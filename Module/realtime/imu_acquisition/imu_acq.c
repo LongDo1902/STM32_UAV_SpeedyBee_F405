@@ -531,8 +531,8 @@ IMU_ACQ_On_EXTI(uint16_t gpio_pin)
         return IMU_ACQ_EXTI_RECOVERY_REQUESTED;
     }
 
-    watermark_reference_us_ = _irq_timestamp_us;
-    silence_reported_       = false;
+    watermark_reference_us_                      = _irq_timestamp_us;
+    silence_reported_                            = false;
     dma_slot_[_free_slot_index].state            = IMU_DMA_SLOT_ACTIVE;
     dma_slot_[_free_slot_index].irq_timestamp_us = _irq_timestamp_us;
     filling_dma_slot_                            = _free_slot_index;
@@ -758,8 +758,8 @@ IMU_ACQ_RunRecoveryIfNeeded(void)
 
     _primask = IMU_ACQ_EnterCritical();
     {
-        recovery_in_process_ = false;
-        recovery_requested_  = false;
+        recovery_in_process_    = false;
+        recovery_requested_     = false;
         watermark_reference_us_ = IMU_ACQ_NowUs();
         status_.fifo_recovery_count++;
     }
@@ -905,7 +905,7 @@ static bool
 IMU_ACQ_Publish(IMU_DMA_Slot_t *slot, IMU_Sample_t *sample)
 {
     uint32_t primask = IMU_ACQ_EnterCritical();
-    slot->state = IMU_DMA_SLOT_FREE;
+    slot->state      = IMU_DMA_SLOT_FREE;
     if (recovery_requested_) {
         IMU_ACQ_ExitCritical(primask);
         return false;
@@ -986,11 +986,10 @@ IMU_ACQ_ProcessNextBatch(IMU_Sample_t *pOutSample)
         return IMU_ACQ_PROCESS_DROPPED;
     }
 
-    _imu_sample.irq_timestamp_us       = _p_dma_slot->irq_timestamp_us;
-    _imu_sample.mid_avg_timestamp_us   = _p_dma_slot->irq_timestamp_us - IMU_BATCH_MIDPOINT_OFFSET_US;
-    _imu_sample.dt_us = previous_timestamp_valid_
-                            ? _imu_sample.mid_avg_timestamp_us - previous_timestamp_us_
-                            : IMU_OUTPUT_PERIOD_US;
+    _imu_sample.irq_timestamp_us     = _p_dma_slot->irq_timestamp_us;
+    _imu_sample.mid_avg_timestamp_us = _p_dma_slot->irq_timestamp_us - IMU_BATCH_MIDPOINT_OFFSET_US;
+    _imu_sample.dt_us = previous_timestamp_valid_ ? _imu_sample.mid_avg_timestamp_us - previous_timestamp_us_
+                                                  : IMU_OUTPUT_PERIOD_US;
     if (_imu_sample.dt_us < IMU_DT_MIN_US || _imu_sample.dt_us > IMU_DT_MAX_US) {
         _imu_sample.fault_flags = IMU_FAULT_BAD_DT;
     }
@@ -1015,8 +1014,7 @@ IMU_ACQ_ReadLatestSample(IMU_Sample_t *pOutSample)
     }
 
     uint32_t _primask = IMU_ACQ_EnterCritical();
-    if (latest_sample_valid_ &&
-        IMU_ACQ_NowUs() - latest_sample_.irq_timestamp_us >= IMU_FRESHNESS_US) {
+    if (latest_sample_valid_ && IMU_ACQ_NowUs() - latest_sample_.irq_timestamp_us >= IMU_FRESHNESS_US) {
         latest_sample_valid_ = false;
     }
     const bool _valid = latest_sample_valid_;
