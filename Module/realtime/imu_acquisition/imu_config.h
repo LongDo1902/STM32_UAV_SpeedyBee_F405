@@ -29,7 +29,7 @@
 // Health limits for the measured 4 kHz interval; unsigned timestamp subtraction supports timer wraparound
 #define IMU_DT_MIN_US   175U
 #define IMU_DT_MAX_US   350U
-#define IMU_TIMEOUT_US  1000000U // One-second timeout threshold reserved for acquisition monitoring
+#define IMU_TIMEOUT_US  1000000U // Maximum active DMA age before worker recovery
 
 // Number of stationary samples used for blocking startup gyro-bias calibration
 #define IMU_GYRO_CALIBRATION_SAMPLE_COUNT 200U

@@ -2,49 +2,13 @@
 #define IMU_ACQ_H
 
 #include "imu/core/icm42688_types.h"
+#include "imu_config.h"
 #include <stdbool.h>
 #include <stdint.h>
 
-/**
- * @brief   Fault bit accumulated btw published IMU samples
- *          Runtime faults remain latched until the worker/IMU_Task attaches them to a sample's fault_flags.
- *          A failure recovery is also counted in IMU_ACQ_Status_t and stops acquisition, so no later sample
- * may be available to carry its bit.
- * @note    Values are bit masks and ORed together in IMU_Sample_t::fault_flags
- */
-typedef enum
-{
-    IMU_FAULT_NONE                  = 0U,        // No fault was latched for this publication interval
-    IMU_FAULT_EXTI_WHILE_DMA_ACTIVE = (1U << 0), // A new WTM interrupt arrived before the prior DMA completed
-    IMU_FAULT_NO_FREE_DMA_SLOT      = (1U << 1), // Both ping-pong slots were unavailable at a WTM
-    IMU_FAULT_DMA_START             = (1U << 2), // HAL rejected the FIFO DMA start
-    IMU_FAULT_DMA_TRANSFER          = (1u << 3), // An accepted DMA transfer later failed
-    IMU_FAULT_FIFO_PARSE            = (1u << 4), // DMA payload did not match the required FIFO batch format
-    IMU_FAULT_BAD_DT                = (1u << 5), // Measurement interval is outside of IMU_DT_MIN/MAX_US
-    IMU_FAULT_FIFO_RECOVERY_FAILED  = (1u << 6), // FIFO resynchronization failed and acquisition stopped
-} IMU_Fault_t;
-
-typedef struct
-{
-    uint32_t irq_timestamp_us;       // MCU time when the FIFO WTM EXTI was captured
-    uint32_t published_timestamp_us; // MCU time after parsing, calibration, and averaging completed
-    uint32_t mid_avg_timestamp_us;   // Estimated midpoint time of the averaged physical measurement
-
-    uint32_t sequence;    // Increments for every published batch and may wrap during long operation
-    uint32_t fault_flags; // IMU_Fault_t bits accumulated since the prev published sample
-
-    // Invertal between consecutive 4kHz measurement timestamps
-    uint32_t dt_us;
-    float    dt_s;
-
-    // Average of the calibrated FIFO frames represented by this output
-    float gyro_dps[3];
-    float accel_g[3];
-    float temp_c;
-
-    bool healthy;
-} IMU_Sample_t;
-
+/* =====================================================================
+ *  HARDWARE CONFIGURATION
+ * ===================================================================== */
 /**
  * @brief   Hardware resources owned by the real-time IMU acquisition module.
  *          The SPI peripheral and 1 MHz timer must remain valid for the module lifetime, and
@@ -65,6 +29,86 @@ typedef struct
     TIM_HandleTypeDef *htim_us;
 } IMU_ACQ_Config_t;
 
+
+/* =====================================================================
+ *  INTERRUPT AND WORKER RESULTS
+ * ===================================================================== */
+/**
+ * @brief   Outcome returned by the EXTI path after inspecting acquisition and recovery state.
+ *          The result distinguishes an unrelated/disabled interrupt from a started DMA transfer and
+ *          an event that deferred work to the recovery path.
+ */
+typedef enum
+{
+    IMU_ACQ_EXTI_IGNORED = 0,
+    IMU_ACQ_EXTI_DMA_STARTED,
+    IMU_ACQ_EXTI_RECOVERY_REQUESTED,
+} IMU_ACQ_EXTI_Result_t;
+
+/**
+ * @brief   Result of one worker-side processing attempt.
+ *          A dropped result includes malformed batches and completed/failed recovery attempts; NONE
+ *          indicates that no publishable batch was available yet. Only PUBLISHED guarantees that
+ *          the caller's output structure was updated.
+ */
+typedef enum
+{
+    IMU_ACQ_PROCESS_NONE = 0,
+    IMU_ACQ_PROCESS_PUBLISHED,
+    IMU_ACQ_PROCESS_DROPPED,
+} IMU_ACQ_ProcessResult_t;
+
+
+/* =====================================================================
+ *  SAMPLE FAULTS AND MEASUREMENTS
+ * ===================================================================== */
+/**
+ * @brief   Fault bits combined in IMU_Sample_t::fault_flags.
+ *          Faults stay latched until the worker publishes the next sample. If recovery
+ *          fails, acquisition stops and IMU_ACQ_Status_t records the failure.
+ */
+typedef enum
+{
+    IMU_FAULT_NONE                  = 0U,        // No fault was latched for this publication interval
+    IMU_FAULT_EXTI_WHILE_DMA_ACTIVE = (1U << 0), // A new WTM interrupt arrived before the prior DMA completed
+    IMU_FAULT_NO_FREE_DMA_SLOT      = (1U << 1), // Both ping-pong slots were unavailable at a WTM
+    IMU_FAULT_DMA_START             = (1U << 2), // HAL rejected the FIFO DMA start
+    IMU_FAULT_DMA_TRANSFER          = (1u << 3), // An accepted DMA transfer later failed
+    IMU_FAULT_FIFO_PARSE            = (1u << 4), // DMA payload did not match the required FIFO batch format
+    IMU_FAULT_BAD_DT                = (1u << 5), // Measurement interval is outside of IMU_DT_MIN/MAX_US
+    IMU_FAULT_FIFO_RECOVERY_FAILED  = (1u << 6), // FIFO resynchronization failed and acquisition stopped
+    IMU_FAULT_DMA_TIMEOUT           = (1U << 7), // Active DMA exceeded IMU_TIMEOUT_US
+} IMU_Fault_t;
+
+/**
+ * @brief   One published sample averaged from two consecutive FIFO frames.
+ *          Use sequence to detect new data and fault_flags to diagnose an unhealthy sample.
+ */
+typedef struct
+{
+    uint32_t irq_timestamp_us;       // MCU time when the FIFO WTM EXTI was captured
+    uint32_t published_timestamp_us; // MCU time after parsing, calibration, and averaging completed
+    uint32_t mid_avg_timestamp_us;   // Estimated midpoint time of the averaged physical measurement
+
+    uint32_t sequence;    // Increments for every published batch and may wrap during long operation
+    uint32_t fault_flags; // IMU_Fault_t bits accumulated since the previous published sample
+
+    // Interval between sample midpoints, nominally 250 us
+    uint32_t dt_us;
+    float    dt_s;
+
+    // Average of the calibrated FIFO frames represented by this output
+    float gyro_dps[3];
+    float accel_g[3];
+    float temp_c;
+
+    bool healthy; // True when the interval is valid and no faults are latched
+} IMU_Sample_t;
+
+
+/* =====================================================================
+ *  ACQUISITION DIAGNOSTICS
+ * ===================================================================== */
 /**
  * @brief   Cumulative diagnostics for interrupt, DMA, recovery, parsing, publication, and timing
  *          behavior. Counters are reset by IMU_ACQ_Init() and copied atomically by
@@ -93,37 +137,13 @@ typedef struct
     uint32_t recovery_discarded_slot_count; // Pre-recovery DMA slots discarded to restore timeline
                                             // consistency
 
-    uint32_t bad_dt_count; // Published samples whose measured interval was outside configured
-                           // health limits
-    uint32_t last_dt_us;   // Most recently measured interval between published measurement timestamps
-    uint32_t min_dt_us;    // Smallest observed interval since initialization
-    uint32_t max_dt_us;    // Largest observed interval since initialization
+    uint32_t bad_dt_count;      // Published samples whose measured interval was outside configured
+                                // health limits
+    uint32_t last_dt_us;        // Most recently measured interval between published measurement timestamps
+    uint32_t min_dt_us;         // Smallest observed interval since initialization
+    uint32_t max_dt_us;         // Largest observed interval since initialization
+    uint32_t dma_timeout_count; // Active transfers aborted by the worker after timeout
 } IMU_ACQ_Status_t;
-
-/**
- * @brief   Result of one worker-side processing attempt.
- *          A dropped result includes malformed batches and completed/failed recovery attempts; NONE
- *          indicates that no publishable batch was available yet. Only PUBLISHED guarantees that
- *          the caller's output structure was updated.
- */
-typedef enum
-{
-    IMU_ACQ_PROCESS_NONE = 0,
-    IMU_ACQ_PROCESS_PUBLISHED,
-    IMU_ACQ_PROCESS_DROPPED,
-} IMU_ACQ_ProcessResult_t;
-
-/**
- * @brief   Outcome returned by the EXTI path after inspecting acquisition and recovery state.
- *          The result distinguishes an unrelated/disabled interrupt from a started DMA transfer and
- *          an event that deferred work to the recovery path.
- */
-typedef enum
-{
-    IMU_ACQ_EXTI_IGNORED = 0,
-    IMU_ACQ_EXTI_DMA_STARTED,
-    IMU_ACQ_EXTI_RECOVERY_REQUESTED,
-} IMU_ACQ_EXTI_Result_t;
 
 
 /* =====================================================================
@@ -218,6 +238,7 @@ bool IMU_ACQ_ReadNewSample(IMU_Sample_t *pOutSample, uint32_t *lastSequence);
  *          published.
  * @return  Processing result indicating no work, a published sample, or a dropped batch/recovery
  *          event.
+ * @note    Call periodically even without notifications to detect a lost DMA callback.
  * @warning Call from one worker/task context only. This function performs FIFO parsing and may run
  *          blocking recovery register transactions; it is not intended for ISR use.
  */

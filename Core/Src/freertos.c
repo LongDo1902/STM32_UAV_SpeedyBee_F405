@@ -113,12 +113,11 @@ Start_IMU_Task(void *argument)
 
     /* Infinite loop */
     for (;;) {
-        // Sleep and wait until an ISR wakes this 'IMU_Task'
-        // Or "if nobody has notified me, BLOCK this task forever" so processor can run other tasks
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // A lost DMA callback can leave EXTI masked. Periodically service the timeout
+        // even when no ISR can notify us. Normal transfers still wake the task immediately.
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
 
-        // Someone just called 'IMU_Task'
-        // Drain everything before sleeping again
+        // Drain all pending work before sleeping again.
         for (;;) {
             IMU_ACQ_ProcessResult_t result = IMU_ACQ_ProcessNextBatch(&_imu_sample);
 
