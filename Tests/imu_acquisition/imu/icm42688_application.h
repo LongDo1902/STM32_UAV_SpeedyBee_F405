@@ -16,7 +16,18 @@ static bool sensor_ready, cs_high = true;
 #define ICM42688_FIFO_Flush(...) true
 #define ICM42688_ReadRegs_DMA_Start(...) (cs_high = false, true)
 #define ICM42688_DMA_End(...) (cs_high = true)
-#define ICM42688_Calibrate_FIFO_Frame(...) true
+// Simulate a DMA interrupt while the worker is decoding the other slot.
+static SPI_HandleTypeDef *error_during_decode;
+static bool calibrate_frame(void)
+{
+    if (error_during_decode) {
+        SPI_HandleTypeDef *spi = error_during_decode;
+        error_during_decode = NULL;
+        return IMU_ACQ_On_SPI_DMA_Error(spi);
+    }
+    return true;
+}
+#define ICM42688_Calibrate_FIFO_Frame(...) calibrate_frame()
 #define ICM42688_FIFO_Parse_One_Byte_Frame(handle, frame, bytes, size, pos) \
     ((void)(bytes), (frame)->accel_valid = (frame)->gyro_valid = (frame)->temp_valid = true, \
      (frame)->packet_size = 16, *(pos) += 16, true)

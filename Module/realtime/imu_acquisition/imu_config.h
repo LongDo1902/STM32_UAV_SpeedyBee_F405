@@ -29,6 +29,8 @@
 // Health limits for the measured 4 kHz interval; unsigned timestamp subtraction supports timer wraparound
 #define IMU_DT_MIN_US   175U
 #define IMU_DT_MAX_US   350U
+// Four output periods from the watermark. DMA ownership has a separate abort deadline.
+#define IMU_FRESHNESS_US (4U * IMU_OUTPUT_PERIOD_US)
 #define IMU_TIMEOUT_US  1000000U // Maximum active DMA age before worker recovery
 
 // Number of stationary samples used for blocking startup gyro-bias calibration

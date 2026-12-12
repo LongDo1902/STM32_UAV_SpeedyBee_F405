@@ -113,9 +113,8 @@ Start_IMU_Task(void *argument)
 
     /* Infinite loop */
     for (;;) {
-        // A lost DMA callback can leave EXTI masked. Periodically service the timeout
-        // even when no ISR can notify us. Normal transfers still wake the task immediately.
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        // Check for silence every idle tick (1 ms). DMA notifications still wake us immediately.
+        ulTaskNotifyTake(pdTRUE, 1U);
 
         // Drain all pending work before sleeping again.
         for (;;) {

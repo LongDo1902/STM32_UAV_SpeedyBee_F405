@@ -90,6 +90,10 @@ static volatile bool     initialized_      = false;
 static volatile uint8_t  filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
 static volatile uint32_t completion_order_ = 0U;
 
+// Measure silence from arming or the last accepted watermark, including before the first sample.
+static volatile uint32_t watermark_reference_us_;
+static volatile bool     silence_reported_;
+
 static uint32_t published_sequence_  = 0U;
 static bool     latest_sample_valid_ = false;
 
@@ -338,7 +342,9 @@ IMU_ACQ_Init(const IMU_ACQ_Config_t *pAcqConfig)
     }
 
     // Software state and sensor routing are now ready for watermark callbacks
-    initialized_ = true;
+    watermark_reference_us_ = IMU_ACQ_NowUs();
+    silence_reported_       = false;
+    initialized_            = true;
 
     // Restore the EXTI line. A fresh pending watermark can now enter the callback while
     // initialized_ is already true
@@ -442,36 +448,6 @@ IMU_ACQ_ReleaseSlot(uint8_t slotIndex)
  * ===================================================================== */
 
 /**
- * @brief   Atomically latch one or more acquisition fault bits.
- *          Existing bits are preserved until IMU_ACQ_TakePendingFaults() transfers the complete set
- *          to a published sample.
- * @param   fault  IMU_Fault_t bit mask to OR into pending_faults_.
- */
-static void
-IMU_ACQ_LatchFault(uint32_t fault)
-{
-    uint32_t _primask = IMU_ACQ_EnterCritical();
-    pending_faults_ |= fault;
-    IMU_ACQ_ExitCritical(_primask);
-}
-
-/**
- * @brief   Atomically take and clear all pending acquisition faults.
- *          Clearing occurs in the same critical section as the copy, allowing callbacks to begin
- *          accumulating the next sample's faults without losing any bit set before the snapshot.
- * @return  IMU_Fault_t bit mask accumulated since the previous take operation.
- */
-static uint32_t
-IMU_ACQ_TakePendingFaults(void)
-{
-    uint32_t _primask      = IMU_ACQ_EnterCritical();
-    uint32_t _copied_fault = pending_faults_;
-    pending_faults_        = IMU_FAULT_NONE;
-    IMU_ACQ_ExitCritical(_primask);
-    return _copied_fault;
-}
-
-/**
  * @brief   Request acquisition recovery, latch fault bits, and immediately mask IMU INT1 EXTI.
  *          Masking at the same time as the state update prevents another watermark from starting a
  *          transfer before the worker services the recovery request.
@@ -483,8 +459,26 @@ static void
 IMU_ACQ_RecoveryRequestedLocked(uint32_t fault)
 {
     pending_faults_ |= fault;
-    recovery_requested_ = true;
+    latest_sample_valid_ = false;
+    recovery_requested_  = true;
     EXTI->IMR &= ~(uint32_t)acq_config_.int1_gpio_pin;
+}
+
+/**
+ * @brief   Request one recovery per silent interval, including when a late edge wakes us first.
+ * @warning Caller holds the critical section and has ruled out active DMA and pending recovery.
+ */
+static bool
+IMU_ACQ_CheckSilenceLocked(uint32_t now_us)
+{
+    if (silence_reported_ || now_us - watermark_reference_us_ < IMU_FRESHNESS_US) {
+        return false;
+    }
+
+    silence_reported_ = true;
+    status_.watermark_timeout_count++;
+    IMU_ACQ_RecoveryRequestedLocked(IMU_FAULT_WATERMARK_TIMEOUT);
+    return true;
 }
 
 /* =====================================================================
@@ -522,6 +516,11 @@ IMU_ACQ_On_EXTI(uint16_t gpio_pin)
         return IMU_ACQ_EXTI_RECOVERY_REQUESTED;
     }
 
+    if (IMU_ACQ_CheckSilenceLocked(_irq_timestamp_us)) {
+        IMU_ACQ_ExitCritical(_primask);
+        return IMU_ACQ_EXTI_RECOVERY_REQUESTED;
+    }
+
     // Both slots occupied means this watermark cannot be drained on schedule; request timeline
     // resynchronization
     const uint8_t _free_slot_index = IMU_ACQ_FindFreeSlotLocked();
@@ -532,6 +531,8 @@ IMU_ACQ_On_EXTI(uint16_t gpio_pin)
         return IMU_ACQ_EXTI_RECOVERY_REQUESTED;
     }
 
+    watermark_reference_us_ = _irq_timestamp_us;
+    silence_reported_       = false;
     dma_slot_[_free_slot_index].state            = IMU_DMA_SLOT_ACTIVE;
     dma_slot_[_free_slot_index].irq_timestamp_us = _irq_timestamp_us;
     filling_dma_slot_                            = _free_slot_index;
@@ -661,7 +662,7 @@ IMU_ACQ_StopSpiDma(void)
 }
 
 /**
- * @brief   Check for stalled DMA and run pending FIFO recovery from worker context.
+ * @brief   Check watermark and DMA deadlines and service FIFO recovery from worker context.
  *          The routine blocks new EXTI transfers, disables watermark routing, flushes sensor FIFO
  *          data, clears a pending MCU EXTI edge, discards all pre-recovery slots, resets timestamp
  *          continuity, and then restores watermark routing. A hardware-access failure stops
@@ -685,11 +686,15 @@ IMU_ACQ_RunRecoveryIfNeeded(void)
         status_.dma_timeout_count++;
         filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
     }
-    else if (!recovery_requested_) {
+    else if (active == IMU_DMA_INVALID_SLOT_IDX && !recovery_requested_) {
+        (void)IMU_ACQ_CheckSilenceLocked(IMU_ACQ_NowUs());
+    }
+
+    if (!recovery_requested_) {
         IMU_ACQ_ExitCritical(_primask);
         return IMU_ACQ_RECOVERY_NOT_NEEDED;
     }
-    else if (active != IMU_DMA_INVALID_SLOT_IDX) {
+    if (filling_dma_slot_ != IMU_DMA_INVALID_SLOT_IDX) {
         IMU_ACQ_ExitCritical(_primask);
         return IMU_ACQ_RECOVERY_NEEDED_BUT_WAIT_DMA;
     }
@@ -755,6 +760,7 @@ IMU_ACQ_RunRecoveryIfNeeded(void)
     {
         recovery_in_process_ = false;
         recovery_requested_  = false;
+        watermark_reference_us_ = IMU_ACQ_NowUs();
         status_.fifo_recovery_count++;
     }
     IMU_ACQ_ExitCritical(_primask);
@@ -892,20 +898,43 @@ IMU_ACQ_UpdateDtStatus(uint32_t dt_us)
 }
 
 /**
- * @brief   Publish one processed IMU sample atomically for readers.
- *          The sample copy and validity flag update share one critical section so readers cannot
- *          observe a partially updated structure.
- * @param   pImuSample  Pointer to the sample to publish.
+ * @brief   Release the decoded slot and commit its sample only if recovery is still clear.
+ *          Callbacks cannot interrupt the decision to consume faults and advance the sequence.
  */
-static void
-IMU_ACQ_Publish(const IMU_Sample_t *pImuSample)
+static bool
+IMU_ACQ_Publish(IMU_DMA_Slot_t *slot, IMU_Sample_t *sample)
 {
-    uint32_t _primask = IMU_ACQ_EnterCritical();
-    {
-        latest_sample_       = *pImuSample;
-        latest_sample_valid_ = true;
+    uint32_t primask = IMU_ACQ_EnterCritical();
+    slot->state = IMU_DMA_SLOT_FREE;
+    if (recovery_requested_) {
+        IMU_ACQ_ExitCritical(primask);
+        return false;
     }
-    IMU_ACQ_ExitCritical(_primask);
+
+    sample->published_timestamp_us = IMU_ACQ_NowUs();
+    if (sample->published_timestamp_us - sample->irq_timestamp_us >= IMU_FRESHNESS_US) {
+        status_.stale_batch_count++;
+        IMU_ACQ_RecoveryRequestedLocked(IMU_FAULT_STALE_BATCH);
+        IMU_ACQ_ExitCritical(primask);
+        return false;
+    }
+
+    sample->sequence = ++published_sequence_;
+    sample->fault_flags |= pending_faults_;
+    pending_faults_ = IMU_FAULT_NONE;
+    sample->healthy = sample->fault_flags == IMU_FAULT_NONE;
+
+    previous_timestamp_us_    = sample->mid_avg_timestamp_us;
+    previous_timestamp_valid_ = true;
+    if (sample->fault_flags & IMU_FAULT_BAD_DT) {
+        status_.bad_dt_count++;
+    }
+    IMU_ACQ_UpdateDtStatus(sample->dt_us);
+    status_.published_sample_count++;
+    latest_sample_       = *sample;
+    latest_sample_valid_ = true;
+    IMU_ACQ_ExitCritical(primask);
+    return true;
 }
 
 IMU_ACQ_ProcessResult_t
@@ -959,44 +988,18 @@ IMU_ACQ_ProcessNextBatch(IMU_Sample_t *pOutSample)
 
     _imu_sample.irq_timestamp_us       = _p_dma_slot->irq_timestamp_us;
     _imu_sample.mid_avg_timestamp_us   = _p_dma_slot->irq_timestamp_us - IMU_BATCH_MIDPOINT_OFFSET_US;
-    _imu_sample.published_timestamp_us = IMU_ACQ_NowUs();
-
-    bool _dt_valid = true;
-
-    if (!previous_timestamp_valid_) {
-        _imu_sample.dt_us         = IMU_OUTPUT_PERIOD_US;
-        previous_timestamp_valid_ = true;
+    _imu_sample.dt_us = previous_timestamp_valid_
+                            ? _imu_sample.mid_avg_timestamp_us - previous_timestamp_us_
+                            : IMU_OUTPUT_PERIOD_US;
+    if (_imu_sample.dt_us < IMU_DT_MIN_US || _imu_sample.dt_us > IMU_DT_MAX_US) {
+        _imu_sample.fault_flags = IMU_FAULT_BAD_DT;
     }
-    else {
-        _imu_sample.dt_us = _imu_sample.mid_avg_timestamp_us - previous_timestamp_us_;
+    _imu_sample.dt_s = (float)_imu_sample.dt_us * 0.000001f;
 
-        if ((_imu_sample.dt_us < IMU_DT_MIN_US) || (_imu_sample.dt_us > IMU_DT_MAX_US)) {
-            _dt_valid = false;
-            status_.bad_dt_count++;
-            IMU_ACQ_LatchFault(IMU_FAULT_BAD_DT);
-        }
+    if (!IMU_ACQ_Publish(_p_dma_slot, &_imu_sample)) {
+        return IMU_ACQ_PROCESS_DROPPED;
     }
-
-    previous_timestamp_us_ = _imu_sample.mid_avg_timestamp_us;
-    _imu_sample.dt_s       = (float)_imu_sample.dt_us * 0.000001f;
-    _imu_sample.sequence   = ++published_sequence_;
-
-    IMU_ACQ_UpdateDtStatus(_imu_sample.dt_us);
-
-    _imu_sample.fault_flags = IMU_ACQ_TakePendingFaults();
-    _imu_sample.healthy     = _dt_valid && (_imu_sample.fault_flags == IMU_FAULT_NONE);
-
-    /**
-     * Publish through two paths:
-     *  - pOutSample returns the result synchronously to the real-time worker.
-     *  - latest_sample_ is an atomic mailbox snapshot for telemetry, logging, or slower
-     * consumers.
-     */
     *pOutSample = _imu_sample;
-    IMU_ACQ_Publish(&_imu_sample);
-    status_.published_sample_count++;
-
-    IMU_ACQ_ReleaseSlot(_oldest_ready_slot);
     return IMU_ACQ_PROCESS_PUBLISHED;
 }
 
@@ -1011,8 +1014,12 @@ IMU_ACQ_ReadLatestSample(IMU_Sample_t *pOutSample)
         return false;
     }
 
-    uint32_t   _primask = IMU_ACQ_EnterCritical();
-    const bool _valid   = latest_sample_valid_;
+    uint32_t _primask = IMU_ACQ_EnterCritical();
+    if (latest_sample_valid_ &&
+        IMU_ACQ_NowUs() - latest_sample_.irq_timestamp_us >= IMU_FRESHNESS_US) {
+        latest_sample_valid_ = false;
+    }
+    const bool _valid = latest_sample_valid_;
 
     if (_valid) {
         *pOutSample = latest_sample_;

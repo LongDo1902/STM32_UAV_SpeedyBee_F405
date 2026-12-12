@@ -78,6 +78,8 @@ typedef enum
     IMU_FAULT_BAD_DT                = (1u << 5), // Measurement interval is outside of IMU_DT_MIN/MAX_US
     IMU_FAULT_FIFO_RECOVERY_FAILED  = (1u << 6), // FIFO resynchronization failed and acquisition stopped
     IMU_FAULT_DMA_TIMEOUT           = (1U << 7), // Active DMA exceeded IMU_TIMEOUT_US
+    IMU_FAULT_WATERMARK_TIMEOUT     = (1U << 8), // No FIFO watermark within IMU_FRESHNESS_US
+    IMU_FAULT_STALE_BATCH           = (1U << 9), // Batch expired before publication
 } IMU_Fault_t;
 
 /**
@@ -143,6 +145,8 @@ typedef struct
     uint32_t min_dt_us;         // Smallest observed interval since initialization
     uint32_t max_dt_us;         // Largest observed interval since initialization
     uint32_t dma_timeout_count; // Active transfers aborted by the worker after timeout
+    uint32_t watermark_timeout_count; // Silent intervals detected while waiting for INT1
+    uint32_t stale_batch_count;       // Expired batches rejected at publication
 } IMU_ACQ_Status_t;
 
 
@@ -210,8 +214,8 @@ bool IMU_ACQ_On_SPI_DMA_Error(SPI_HandleTypeDef *hspi);
  *          context.
  * @param   pOutSample  Pointer to the returned IMU sample.
  * @return  true when a published sample is available, otherwise false.
- * @note    A successful recovery invalidates the mailbox until a clean post-recovery sample is
- *          published.
+ * @note    Reads fail during recovery and once the watermark is IMU_FRESHNESS_US old.
+ *          The first fresh sample after recovery carries the latched faults.
  */
 bool IMU_ACQ_ReadLatestSample(IMU_Sample_t *pOutSample);
 
@@ -238,7 +242,8 @@ bool IMU_ACQ_ReadNewSample(IMU_Sample_t *pOutSample, uint32_t *lastSequence);
  *          published.
  * @return  Processing result indicating no work, a published sample, or a dropped batch/recovery
  *          event.
- * @note    Call periodically even without notifications to detect a lost DMA callback.
+ * @note    Call periodically even without notifications to detect missing watermarks or DMA
+ *          callbacks. Recovery during decode discards the batch without consuming its faults.
  * @warning Call from one worker/task context only. This function performs FIFO parsing and may run
  *          blocking recovery register transactions; it is not intended for ISR use.
  */
