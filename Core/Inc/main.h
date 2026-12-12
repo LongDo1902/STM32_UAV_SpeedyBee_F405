@@ -37,6 +37,16 @@ extern "C" {
 /* Exported types ------------------------------------------------------------*/
 /* USER CODE BEGIN ET */
 extern IMU_ACQ_Config_t imu_acq_config_;
+
+typedef enum
+{
+    IMU_TASK_NOT_STARTED = 0,
+    IMU_TASK_CREATE_FAILED,
+    IMU_TASK_INITIALIZING,
+    IMU_TASK_INIT_FAILED,
+    IMU_TASK_RUNNING,
+    IMU_TASK_FATAL_STOPPED,
+} IMU_TaskState_t;
 /* USER CODE END ET */
 
 /* Exported constants --------------------------------------------------------*/
@@ -53,6 +63,8 @@ extern IMU_ACQ_Config_t imu_acq_config_;
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
+// On initialization or recovery failure, IMU_ACQ_GetStatus() provides the cause.
+IMU_TaskState_t IMU_Task_GetState(void);
 
 /* USER CODE END EFP */
 

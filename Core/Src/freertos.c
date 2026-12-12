@@ -28,6 +28,7 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
+static volatile IMU_TaskState_t imu_task_state_ = IMU_TASK_NOT_STARTED;
 static TaskHandle_t imu_task_handle_ = NULL; // Native FreeRTOS TaskHandle, the task itself is the same task
 
 /* USER CODE END Variables */
@@ -42,6 +43,7 @@ const osThreadAttr_t IMU_Task_attributes = {
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
 static void IMU_Task_NotifyFromISR(void);
+static void IMU_Task_Stop(IMU_TaskState_t state);
 
 /* USER CODE END FunctionPrototypes */
 
@@ -77,6 +79,9 @@ MX_FREERTOS_Init(void)
     IMU_TaskHandle = osThreadNew(Start_IMU_Task, NULL, &IMU_Task_attributes);
 
     /* USER CODE BEGIN RTOS_THREADS */
+    if (IMU_TaskHandle == NULL) {
+        imu_task_state_ = IMU_TASK_CREATE_FAILED;
+    }
     /* add threads, ... */
     // dshotMotorTaskHandle = osThreadNew(DshotMotorControlTask, NULL, &dshotMotorTask_attributes);
     /* USER CODE END RTOS_THREADS */
@@ -102,12 +107,11 @@ Start_IMU_Task(void *argument)
     // Handle of 'IMU_Task'
     imu_task_handle_ = xTaskGetCurrentTaskHandle();
 
-    // IMU Init
+    imu_task_state_ = IMU_TASK_INITIALIZING;
     if (!IMU_ACQ_Init(&imu_acq_config_)) {
-        for (;;) {
-            vTaskDelay(pdMS_TO_TICKS(1000)); // Sleep for 1 sec
-        }
+        IMU_Task_Stop(IMU_TASK_INIT_FAILED);
     }
+    imu_task_state_ = IMU_TASK_RUNNING;
 
     IMU_Sample_t _imu_sample = {0};
 
@@ -119,6 +123,10 @@ Start_IMU_Task(void *argument)
         // Drain all pending work before sleeping again.
         for (;;) {
             IMU_ACQ_ProcessResult_t result = IMU_ACQ_ProcessNextBatch(&_imu_sample);
+
+            if (result == IMU_ACQ_PROCESS_DROPPED && IMU_ACQ_IsFatalStopped()) {
+                IMU_Task_Stop(IMU_TASK_FATAL_STOPPED);
+            }
 
             if (result == IMU_ACQ_PROCESS_NONE) {
                 break;
@@ -134,6 +142,23 @@ Start_IMU_Task(void *argument)
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+IMU_TaskState_t
+IMU_Task_GetState(void)
+{
+    return imu_task_state_;
+}
+
+static void
+IMU_Task_Stop(IMU_TaskState_t state)
+{
+    // Keep the failure visible to other tasks and the debugger without periodic polling.
+    imu_task_state_ = state;
+    for (;;) {
+        vTaskSuspend(NULL);
+    }
+}
+
+
 static void
 IMU_Task_NotifyFromISR(void)
 {

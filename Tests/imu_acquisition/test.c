@@ -14,17 +14,38 @@ int main(void)
     IMU_Sample_t sample = {0};
     IMU_ACQ_Status_t status;
 
+    CHECK(!IMU_ACQ_Init(NULL));
+    IMU_ACQ_GetStatus(&status);
+    CHECK(status.failure == IMU_ACQ_FAILURE_CONFIG);
+
     timer.running = true;
     CHECK(!IMU_ACQ_Init(&config));
     CHECK(timer.running);
+    IMU_ACQ_GetStatus(&status);
+    CHECK(status.failure == IMU_ACQ_FAILURE_TIMER);
     timer.running = false;
     CHECK(!IMU_ACQ_Init(&config));
     CHECK(!timer.running);
+    IMU_ACQ_GetStatus(&status);
+    CHECK(status.failure == IMU_ACQ_FAILURE_SENSOR);
     sensor_ready = true;
+    raw_read_ok = false;
+    CHECK(!IMU_ACQ_Init(&config) && !timer.running);
+    IMU_ACQ_GetStatus(&status);
+    CHECK(status.failure == IMU_ACQ_FAILURE_CALIBRATION);
+    raw_read_ok = true;
+    fifo_flush_ok = false;
+    CHECK(!IMU_ACQ_Init(&config) && !timer.running);
+    IMU_ACQ_GetStatus(&status);
+    CHECK(status.failure == IMU_ACQ_FAILURE_FIFO_SETUP);
+    fifo_flush_ok = true;
     CHECK(IMU_ACQ_Init(&config));
 
+    IMU_ACQ_GetStatus(&status);
+    CHECK(status.failure == IMU_ACQ_FAILURE_NONE);
+
     // No first interrupt. A single recovery covers the entire silent interval.
-    timer.counter = UINT32_MAX - 500;
+    timer.counter = UINT32_MAX - 300;
     CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_DROPPED);
     CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_NONE);
     IMU_ACQ_GetStatus(&status);
@@ -36,7 +57,9 @@ int main(void)
     CHECK(IMU_ACQ_On_EXTI(2) == IMU_ACQ_EXTI_RECOVERY_REQUESTED);
     CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_NONE);
     CHECK(!cs_high);
-    timer.counter += IMU_TIMEOUT_US - IMU_OUTPUT_PERIOD_US;
+    timer.counter += 249;
+    CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_NONE);
+    timer.counter++; // 500 us since the original watermark, across timer wrap.
     CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_DROPPED);
     CHECK(cs_high && (exti.IMR & 2));
     CHECK(!IMU_ACQ_On_SPI_DMA_Complete(&spi));
@@ -105,13 +128,14 @@ int main(void)
     IMU_ACQ_GetStatus(&status);
     CHECK(status.watermark_timeout_count == 2);
 
-    // DMA may still finish before its abort deadline, but its data has already expired.
+    // DMA completes just in time. The worker runs only after the watermark deadline.
     timer.counter += 250;
     CHECK(IMU_ACQ_On_EXTI(2) == IMU_ACQ_EXTI_DMA_STARTED);
-    timer.counter += IMU_TIMEOUT_US - 1;
+    timer.counter += IMU_DMA_TIMEOUT_US - 1;
     CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_NONE);
-    CHECK(!cs_high && !IMU_ACQ_ReadLatestSample(&sample));
+    CHECK(!cs_high && IMU_ACQ_ReadLatestSample(&sample));
     CHECK(IMU_ACQ_On_SPI_DMA_Complete(&spi));
+    timer.counter += 501;
     CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_DROPPED);
     CHECK(sample.sequence == 5 && !IMU_ACQ_ReadLatestSample(&sample));
     IMU_ACQ_GetStatus(&status);
@@ -144,13 +168,29 @@ int main(void)
     IMU_ACQ_GetStatus(&status);
     CHECK(status.watermark_timeout_count == 4);
 
+    // A completion at the DMA deadline precedes the next worker tick.
+    CHECK(IMU_ACQ_On_EXTI(2) == IMU_ACQ_EXTI_DMA_STARTED);
+    timer.counter += 500;
+    CHECK(IMU_ACQ_On_SPI_DMA_Complete(&spi));
+    CHECK(cs_high && !IMU_ACQ_On_SPI_DMA_Complete(&spi));
+    CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_DROPPED);
+    IMU_ACQ_GetStatus(&status);
+    CHECK(status.dma_timeout_count == 2 && status.watermark_timeout_count == 4);
+    CHECK(IMU_ACQ_On_EXTI(2) == IMU_ACQ_EXTI_DMA_STARTED);
+    CHECK(IMU_ACQ_On_SPI_DMA_Complete(&spi));
+    CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_PUBLISHED);
+    CHECK(!sample.healthy && sample.fault_flags == (IMU_FAULT_DMA_TIMEOUT | IMU_FAULT_WATERMARK_TIMEOUT));
+
     // Missing callback and no second watermark. An unconfirmed abort is fatal.
     CHECK(IMU_ACQ_On_EXTI(2) == IMU_ACQ_EXTI_DMA_STARTED);
     dma_ready = false;
-    timer.counter += IMU_TIMEOUT_US;
+    timer.counter += IMU_DMA_TIMEOUT_US;
     CHECK(IMU_ACQ_ProcessNextBatch(&sample) == IMU_ACQ_PROCESS_DROPPED);
     CHECK(IMU_ACQ_IsFatalStopped() && !IMU_ACQ_IsInitialized());
     CHECK(!IMU_ACQ_ReadLatestSample(&sample) && !IMU_ACQ_Init(&config));
+    IMU_ACQ_GetStatus(&status);
+    CHECK(status.failure == IMU_ACQ_FAILURE_RECOVERY);
+    CHECK(status.fatal_fault_flags == (IMU_FAULT_DMA_TIMEOUT | IMU_FAULT_FIFO_RECOVERY_FAILED));
     puts("IMU acquisition tests passed");
     return 0;
 }

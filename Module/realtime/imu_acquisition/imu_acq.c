@@ -262,6 +262,7 @@ IMU_ACQ_Init(const IMU_ACQ_Config_t *pAcqConfig)
         (!IMU_ACQ_IsSingleGpioPin(pAcqConfig->int1_gpio_pin)) ||
         (pAcqConfig->hspi->hdmarx->Init.Mode != DMA_NORMAL) ||
         (pAcqConfig->hspi->hdmatx->Init.Mode != DMA_NORMAL)) {
+        status_.failure = IMU_ACQ_FAILURE_CONFIG;
         return false;
     }
 
@@ -303,6 +304,7 @@ IMU_ACQ_Init(const IMU_ACQ_Config_t *pAcqConfig)
 
     __HAL_TIM_SET_COUNTER(acq_config_.htim_us, 0U);          // Establish the acq timestamp epoch
     if (HAL_TIM_Base_Start(acq_config_.htim_us) != HAL_OK) { // Start free-running 1 MHz timebase
+        status_.failure = IMU_ACQ_FAILURE_TIMER;
         return false;
     }
 
@@ -310,14 +312,17 @@ IMU_ACQ_Init(const IMU_ACQ_Config_t *pAcqConfig)
     icm42688_handle_.spi_config.cs_port = acq_config_.cs_port;
     icm42688_handle_.spi_config.cs_pin  = acq_config_.cs_pin;
 
+    IMU_ACQ_Failure_t stage = IMU_ACQ_FAILURE_SENSOR;
     if (!ICM42688_Init(&icm42688_handle_)) {
         goto init_failed;
     }
 
+    stage = IMU_ACQ_FAILURE_CALIBRATION;
     if (!IMU_ACQ_CalibrateGyroBias(IMU_GYRO_CALIBRATION_SAMPLE_COUNT)) {
         goto init_failed;
     }
 
+    stage = IMU_ACQ_FAILURE_FIFO_SETUP;
     // Configure interrupt timing, FIFO watermark, and a clean FIFO before exposing threshold
     // events on INT1
     if (!ICM42688_Set_Int1_FIFO_Threshold_Enable(&icm42688_handle_, false) ||
@@ -352,6 +357,7 @@ IMU_ACQ_Init(const IMU_ACQ_Config_t *pAcqConfig)
     return true;
 
 init_failed:
+    status_.failure = stage;
     (void)HAL_TIM_Base_Stop(acq_config_.htim_us);
     initialized_ = false;
     __HAL_GPIO_EXTI_CLEAR_IT(acq_config_.int1_gpio_pin);
@@ -471,7 +477,7 @@ IMU_ACQ_RecoveryRequestedLocked(uint32_t fault)
 static bool
 IMU_ACQ_CheckSilenceLocked(uint32_t now_us)
 {
-    if (silence_reported_ || now_us - watermark_reference_us_ < IMU_FRESHNESS_US) {
+    if (silence_reported_ || now_us - watermark_reference_us_ < IMU_WATERMARK_TIMEOUT_US) {
         return false;
     }
 
@@ -567,6 +573,13 @@ IMU_ACQ_On_EXTI(uint16_t gpio_pin)
     return IMU_ACQ_EXTI_DMA_STARTED;
 }
 
+// Both the callback and worker check the same deadline while holding the slot lock.
+static bool
+IMU_ACQ_DmaExpiredLocked(uint8_t slot)
+{
+    return IMU_ACQ_NowUs() - dma_slot_[slot].irq_timestamp_us >= IMU_DMA_TIMEOUT_US;
+}
+
 bool
 IMU_ACQ_On_SPI_DMA_Complete(SPI_HandleTypeDef *hspi)
 {
@@ -584,14 +597,20 @@ IMU_ACQ_On_SPI_DMA_Complete(SPI_HandleTypeDef *hspi)
         return false;
     }
 
-    {
-        (void)ICM42688_DMA_End(&icm42688_handle_);
+    const bool expired = IMU_ACQ_DmaExpiredLocked(_active_dma_slot);
+    (void)ICM42688_DMA_End(&icm42688_handle_);
+    filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
+    status_.dma_complete_count++;
 
+    if (expired) {
+        // HAL has released the bus. Only the worker may flush and rearm the sensor.
+        dma_slot_[_active_dma_slot].state = IMU_DMA_SLOT_FREE;
+        status_.dma_timeout_count++;
+        IMU_ACQ_RecoveryRequestedLocked(IMU_FAULT_DMA_TIMEOUT);
+    }
+    else {
         dma_slot_[_active_dma_slot].completion_order = completion_order_++;
         dma_slot_[_active_dma_slot].state            = IMU_DMA_SLOT_READY;
-
-        filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
-        status_.dma_complete_count++;
     }
 
     IMU_ACQ_ExitCritical(_primask);
@@ -678,8 +697,7 @@ IMU_ACQ_RunRecoveryIfNeeded(void)
     uint32_t _primask = IMU_ACQ_EnterCritical();
 
     const uint8_t active    = filling_dma_slot_;
-    const bool    timed_out = active != IMU_DMA_INVALID_SLOT_IDX &&
-                              IMU_ACQ_NowUs() - dma_slot_[active].irq_timestamp_us >= IMU_TIMEOUT_US;
+    const bool    timed_out = active != IMU_DMA_INVALID_SLOT_IDX && IMU_ACQ_DmaExpiredLocked(active);
     if (timed_out) {
         // The worker owns the abort. Ignore late callbacks, but retain the slot until DMA stops.
         IMU_ACQ_RecoveryRequestedLocked(IMU_FAULT_DMA_TIMEOUT);
@@ -775,6 +793,8 @@ recovery_failed:
     {
         status_.fifo_recovery_error_count++;
         pending_faults_ |= IMU_FAULT_FIFO_RECOVERY_FAILED;
+        status_.failure           = IMU_ACQ_FAILURE_RECOVERY;
+        status_.fatal_fault_flags = pending_faults_;
 
         // Stop acquisition instead of accepting callbacks with unknown FIFO, interrupt, or SPI
         // state
@@ -912,7 +932,7 @@ IMU_ACQ_Publish(IMU_DMA_Slot_t *slot, IMU_Sample_t *sample)
     }
 
     sample->published_timestamp_us = IMU_ACQ_NowUs();
-    if (sample->published_timestamp_us - sample->irq_timestamp_us >= IMU_FRESHNESS_US) {
+    if (sample->published_timestamp_us - sample->irq_timestamp_us >= IMU_SAMPLE_MAX_AGE_US) {
         status_.stale_batch_count++;
         IMU_ACQ_RecoveryRequestedLocked(IMU_FAULT_STALE_BATCH);
         IMU_ACQ_ExitCritical(primask);
@@ -1014,7 +1034,7 @@ IMU_ACQ_ReadLatestSample(IMU_Sample_t *pOutSample)
     }
 
     uint32_t _primask = IMU_ACQ_EnterCritical();
-    if (latest_sample_valid_ && IMU_ACQ_NowUs() - latest_sample_.irq_timestamp_us >= IMU_FRESHNESS_US) {
+    if (latest_sample_valid_ && IMU_ACQ_NowUs() - latest_sample_.irq_timestamp_us >= IMU_SAMPLE_MAX_AGE_US) {
         latest_sample_valid_ = false;
     }
     const bool _valid = latest_sample_valid_;

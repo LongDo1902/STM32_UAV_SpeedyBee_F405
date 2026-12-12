@@ -3,8 +3,9 @@
 #include "imu/sensors/icm42688_data.h"
 
 static bool sensor_ready, cs_high = true;
+static bool raw_read_ok = true, fifo_flush_ok = true;
 #define ICM42688_Init(...) sensor_ready
-#define ICM42688_Get_Temp_Accel_Gyro_Raw(...) true
+#define ICM42688_Get_Temp_Accel_Gyro_Raw(...) raw_read_ok
 #define ICM42688_Set_INT_CONFIG1(...) true
 #define ICM42688_Set_Int1_FIFO_Threshold_Enable(...) true
 #define ICM42688_Set_Int1_DataReady_Enable(...) true
@@ -13,7 +14,7 @@ static bool sensor_ready, cs_high = true;
 #define ICM42688_Set_Int1_Config(...) true
 #define ICM42688_Set_FIFO_Watermark(...) true
 #define ICM42688_Set_FIFO_WM_GT_THS(...) true
-#define ICM42688_FIFO_Flush(...) true
+#define ICM42688_FIFO_Flush(...) fifo_flush_ok
 #define ICM42688_ReadRegs_DMA_Start(...) (cs_high = false, true)
 #define ICM42688_DMA_End(...) (cs_high = true)
 // Simulate a DMA interrupt while the worker is decoding the other slot.
