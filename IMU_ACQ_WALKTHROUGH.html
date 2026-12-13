@@ -1,0 +1,1111 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Reading imu_acq.c · A guided execution</title>
+<style>
+body{margin:auto;max-width:1500px;padding:3vw;background:#f5f6f1;color:#173638;font:17px/1.55 system-ui}header{max-width:820px}h1,h2{line-height:1.2}h1{font-size:2.3em}h2{margin-top:2em}a,summary{color:#006458;font-weight:650;cursor:pointer}nav{display:flex;gap:1em;flex-wrap:wrap}section{display:grid;grid-template-columns:minmax(0,2fr) minmax(300px,1fr);gap:1.4rem;margin:1rem 0;border-top:1px solid #bccdc7;padding-top:1rem}pre{background:#10272e;color:#e3f6f1;padding:1em;overflow:auto;font:14px/1.6 monospace;margin:0;border-radius:8px;align-self:start;counter-reset:line var(--start)}span:before{counter-increment:line;content:counter(line);display:inline-block;width:4ch;margin-right:2ch;text-align:right;color:#8fb3b5;user-select:none}h3{margin:0}details{background:#e1eee6;padding:.7em;border-radius:6px}article{align-self:start}p{margin:.7em 0}small{color:#526866} @media(max-width:920px){section{display:flex;flex-direction:column}pre{box-sizing:border-box;width:100%}}
+
+html{scroll-padding-top:5rem}body{max-width:1440px;padding:0 3vw 6em}header{padding:2em 0;max-width:850px}nav{position:sticky;top:0;background:#f5f6f1;z-index:2;padding:.7em 0;border-bottom:1px solid #cad5cd;font-size:.9em;gap:1.4em}nav a{text-decoration:none}h1{margin:.3em 0}h2{margin:.3em 0}a{overflow-wrap:anywhere}a:hover{text-decoration-thickness:3px}.button{background:#006458;color:white;padding:.7em 1em;border-radius:.4em;display:inline-block;text-decoration:none}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:.6em}.grid a,.intro,.end{background:white;border-radius:10px;padding:1em}.grid a{text-decoration:none;border-left:4px solid #92bcb1}.intro{margin-top:3em;border-top:5px solid #006458}.intro p{max-width:85ch}.end{background:#e0eee7}.end a{margin-right:1em}.graph{margin-top:.6em;font-size:.9em;background:#e8ede8}.graph p{padding:.4em;border-bottom:1px solid #cddbd4}section:target,.intro:target{outline:3px solid #d99037;outline-offset:4px}pre{max-height:72vh}article{min-width:0}article h3{overflow-wrap:anywhere}summary{cursor:pointer}li{margin:.5em 0}progress{accent-color:#006458;vertical-align:middle} @media(max-width:650px){nav{font-size:.8em;gap:.8em}body{font-size:16px}h1{font-size:2em}section article{order:-1}pre{font-size:13px}}
+</style><body id="top"><nav><a href="#top">Start</a><a href="#map">12 steps</a><a href="#flow">Execution order</a><a href="#index">Find function</a></nav>
+<header><small>STM32 F405　 /　 IMU_ACQ.C</small><h1>Build one IMU sample, step by step</h1>
+<p><b>Begin with two empty buffers.</b> By step 11 you’ll be able to write the worker that turns their bytes into a sample. Step 12 shows how other code reads it.</p>
+<p><a class="button" href="#s1">Start here → 1 · Draw the two slots</a></p>
+<p>Follow <b>Next step</b> for the writing order. Read the short introduction, study each code panel and open the question to check your prediction. The numbered function links are optional detours. Use your browser’s Back button to return.</p>
+<details><summary>Why does the writing order differ from the running order?</summary><p>Imagine writing TakeOldestReadySlot. It needs EnterCritical and ExitCritical from step 2 and OrderBefore from step 4. It prepares a PROCESSING slot for the worker in step 11. At runtime the worker runs first and calls the selector. When writing, you can finish the selector first and then use it as a single operation.</p></details></header>
+<h2 id="map">Writing order</h2><div class="grid"><a href="#s1">01　Draw the two slots</a><a href="#s2">02　Protect shared fields and read time</a><a href="#s3">03　Prepare the first interrupt</a><a href="#s4">04　Choose a buffer</a><a href="#s5">05　Prepare for failures</a><a href="#s6">06　Reserve a slot and start DMA</a><a href="#s7">07　Finish the transfer</a><a href="#s8">08　Decide whether work can continue</a><a href="#s9">09　Decode into a private sample</a><a href="#s10">10　Commit one finished sample</a><a href="#s11">11　Connect the worker</a><a href="#s12">12　Read the result and diagnose failures</a></div><h2 id="flow">Execution order · one successful batch</h2>
+<p>Follow the same slot through time. The numbers on links refer to writing steps. Times are illustrative.</p><ol><li><a href="#L239">3 · Init</a> — The task starts the module. Both slots are FREE.</li><li><a href="#L489">6 · On_EXTI</a> — 1000 µs · A watermark interrupt reserves slot 0. DMA starts writing to the ACTIVE slot.</li><li><a href="#L582">7 · On_SPI_DMA_Complete</a> — 1040 µs · A separate hardware callback marks slot 0 READY. The FreeRTOS callback wakes the task.</li><li><a href="#L960">11 · ProcessNextBatch</a> — 1050 µs · The task calls the worker. The next four calls happen inside it.</li><li><a href="#L682">8 · RunRecoveryIfNeeded</a> — No recovery is pending. Continue.</li><li><a href="#L403">4 · TakeOldestReadySlot</a> — Claim slot 0 as PROCESSING. Return its index.</li><li><a href="#L820">9 · DecodeAndAverage</a> — Read the two packets into a local candidate. The worker then adds timestamps.</li><li><a href="#L919">10 · Publish</a> — 1070 µs · Free slot 0 and save the sample. The worker copies it to the task at line 1021.</li><li><a href="#L1049">12 · ReadNewSample</a> — Later, a reader can request a fresh sequence through ReadLatestSample.</li></ol><details id="index" open><summary>Find any function by name · 30 functions</summary><p>Each name omits IMU_ACQ_. The number is its writing step.</p><div class="grid"><a href="#L197">3 · CalibrateGyroBias</a><a href="#L472">5 · CheckSilenceLocked</a><a href="#L239">3 · Config_HighOdrInterruptTiming</a><a href="#L820">9 · DecodeAndAverage</a><a href="#L575">5 · DmaExpiredLocked</a><a href="#L140">2 · EXTI_EnableInt1</a><a href="#L140">2 · EXTI_MaskInt1</a><a href="#L108">2 · EnterCritical</a><a href="#L108">2 · ExitCritical</a><a href="#L366">4 · FindFreeSlotLocked</a><a href="#L1071">12 · GetStatus</a><a href="#L239">3 · Init</a><a href="#L1071">12 · IsFatalStopped</a><a href="#L1071">12 · IsInitialized</a><a href="#L168">2 · IsSingleGpioPin</a><a href="#L168">2 · NowUs</a><a href="#L489">6 · On_EXTI</a><a href="#L582">7 · On_SPI_DMA_Complete</a><a href="#L619">7 · On_SPI_DMA_Error</a><a href="#L366">4 · OrderBefore</a><a href="#L960">11 · ProcessNextBatch</a><a href="#L919">10 · Publish</a><a href="#L1024">12 · ReadLatestSample</a><a href="#L1049">12 · ReadNewSample</a><a href="#L437">5 · RecoveryRequestedLocked</a><a href="#L437">5 · ReleaseSlot</a><a href="#L682">8 · RunRecoveryIfNeeded</a><a href="#L650">8 · StopSpiDma</a><a href="#L403">4 · TakeOldestReadySlot</a><a href="#L899">10 · UpdateDtStatus</a></div></details><div class="intro" id="s1"><small>STEP 1 OF 12　</small><progress value="1" max="12"></progress><h2>Draw the two slots</h2><p>Start with paper. Draw slot 0 and slot 1. Give each a state, two byte arrays, an interrupt time and a completion number. Circle FREE in both.</p><p><b>What this prepares</b>　The types describe the boxes. The declarations create them. On_EXTI will fill one box and the worker will take it later.</p></div><section id="L1"><pre style="--start:0"><span></span>#include &quot;imu_acq.h&quot;
+<span></span>#include &quot;imu/icm42688_application.h&quot;
+<span></span>#include &lt;string.h&gt;
+<span></span>
+<span></span>/**
+<span></span> * @file    imu_acq.c
+<span></span> * @brief   Real-time integration assumptions that must be verified on target hardware.
+<span></span> *          FIFO-watermark EXTI latency, SPI DMA duration, worker parsing time, and consumer
+<span></span> *          scheduling must all remain below their respective 8 kHz/4 kHz deadlines. Runtime
+<span></span> *          counters expose missed timing, occupied buffers, DMA failures, parsing failures, and
+<span></span> *          recovery outcomes for validation.
+<span></span> * @note    A dedicated 1 MHz hardware timer timestamps events independently of task scheduling.
+<span></span> *          INT_CONFIG1 uses TPULSE_DURATION=1, TDEASSERT_DISABLE=1, and INT_ASYNC_RESET=0 for ODR
+<span></span> *          operation above 4 kHz.
+<span></span> */
+<span></span>
+<span></span>/* =====================================================================
+<span></span> *  PRIVATE DMA AND RECOVERY TYPES
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>/**
+<span></span> * @brief   Ownership states for one DMA slot.
+<span></span> *          EXTI moves a free slot to ACTIVE, the DMA-complete callback moves it to READY, and the
+<span></span> *          worker claims it as PROCESSING before returning it to FREE. State transitions shared
+<span></span> *          with callbacks require a critical section.
+<span></span> */
+<span></span>typedef enum
+<span></span>{
+<span></span>    IMU_DMA_SLOT_FREE = 0,
+<span></span>    IMU_DMA_SLOT_ACTIVE,
+<span></span>    IMU_DMA_SLOT_READY,
+<span></span>    IMU_DMA_SLOT_PROCESSING,
+<span></span>} IMU_DMA_SlotState_t;
+</pre><article><small><a href="#s1">Step 1</a>　Lines 1–33　<a href="#map">↑ Map</a></small><h3>Names for four possible owners</h3><p>The header gives other files the public interface. These types stay in this C file. Read the enum as a list of allowed values for one field. C assigns ACTIVE the next integer after FREE. Nothing in an enum moves a slot automatically.</p><details><summary>Which instruction actually makes a slot READY?</summary>Find the assignment at 613 in <a href="#L582">line 582</a>. It executes only for an accepted completion that arrived in time.</details></article></section><section id="L34"><pre style="--start:33"><span></span>
+<span></span>/**
+<span></span> * @brief   DMA-owned buffers and metadata for one acquisition slot.
+<span></span> *          tx and rx must remain stable for the full asynchronous SPI transfer. irq_timestamp_us
+<span></span> *          belongs to the watermark that reserved the slot, while completion_order selects the
+<span></span> *          oldest READY slot after callbacks.
+<span></span> */
+<span></span>typedef struct
+<span></span>{
+<span></span>    // HAL DMA reads from tx and writes to rx until the SPI completion/error callback
+<span></span>    uint8_t tx[IMU_SPI_DMA_XFER_BYTES];
+<span></span>    uint8_t rx[IMU_SPI_DMA_XFER_BYTES];
+<span></span>
+<span></span>    // Metadata shared between EXTI, DMA callbacks, recovery, and worker processing
+<span></span>    volatile IMU_DMA_SlotState_t state;
+<span></span>    uint32_t                     irq_timestamp_us;
+<span></span>    uint32_t                     completion_order;
+<span></span>} IMU_DMA_Slot_t;
+</pre><article><small><a href="#s1">Step 1</a>　Lines 34–51　<a href="#map">↑ Map</a></small><h3>One slot owns two arrays</h3><p>Imagine drawing this struct twice. Each drawing has 33 transmit bytes, 33 receive bytes and its own metadata. The sensor sends two 16-byte packets. The extra receive byte arrives while the command goes out. The arrays live inside the struct.</p><details><summary>If a function receives a pointer to a slot, how many bytes of the arrays get copied by passing that pointer?</summary>Zero. The pointer tells the function where the existing struct lives. Watch that same address travel through <a href="#L991">line 991</a> and <a href="#L820">line 820</a>.</details></article></section><section id="L52"><pre style="--start:51"><span></span>
+<span></span>/**
+<span></span> * @brief   Worker-side result of evaluating a pending FIFO recovery request.
+<span></span> *          Recovery waits until DMA releases SPI/CS, then disables the watermark route, flushes
+<span></span> *          FIFO state, discards stale slots, resets timestamp continuity, and re-enables
+<span></span> *          acquisition.
+<span></span> */
+<span></span>typedef enum
+<span></span>{
+<span></span>    IMU_ACQ_RECOVERY_NOT_NEEDED = 0,
+<span></span>    IMU_ACQ_RECOVERY_NEEDED_BUT_WAIT_DMA,
+<span></span>    IMU_ACQ_RECOVERY_DONE,
+<span></span>    IMU_ACQ_RECOVERY_FAILED,
+<span></span>} IMU_ACQ_RecoveryResult_t;
+</pre><article><small><a href="#s1">Step 1</a>　Lines 52–65　<a href="#map">↑ Map</a></small><h3>One enum inside another decision</h3><p>These four outcomes describe a recovery attempt. At <a href="#L960">line 960</a> the worker translates them into the three public processing outcomes. The names tell you which function is speaking.</p><details><summary>Why can DONE lead to DROPPED?</summary>The recovery succeeded by throwing away uncertain data. There is no new sample for the caller.</details></article></section><section id="L66"><pre style="--start:65"><span></span>
+<span></span>/* =====================================================================
+<span></span> *  MODULE STATE
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>/**
+<span></span> * @brief   Module-owned sensor, configuration, slot, mailbox, and diagnostic state.
+<span></span> *          These objects are reset by IMU_ACQ_Init(); objects accessed by both callbacks and worker
+<span></span> *          code are protected with short PRIMASK-based critical sections.
+<span></span> */
+<span></span>static ICM42688_Handle_t         icm42688_handle_;
+<span></span>static ICM42688_Offset_Raw_t     icm42688_offset_raw_;
+<span></span>static IMU_ACQ_Config_t          acq_config_;
+<span></span>static IMU_DMA_Slot_t            dma_slot_[IMU_ACQ_DMA_SLOT_COUNT];
+<span></span>static IMU_Sample_t              latest_sample_;
+<span></span>static volatile IMU_ACQ_Status_t status_;
+</pre><article><small><a href="#s1">Step 1</a>　Lines 66–81　<a href="#map">↑ Map</a></small><h3>Declarations allocate the real storage</h3><p>The earlier typedef describes a shape. Line 79 creates the two actual slots. File-scope static gives these names visibility within this file and the objects last for the program’s lifetime. The trailing underscore is a naming convention.</p><details><summary>Where will the worker leave a copy for a later reader?</summary>In latest_sample_ at line 954. The reader can use that copy after both DMA arrays have been reused.</details></article></section><section id="L82"><pre style="--start:81"><span></span>
+<span></span>/**
+<span></span> * @brief   Acquisition lifecycle, ordering, publication, and recovery state.
+<span></span> *          filling_dma_slot_ identifies the slot whose buffers are currently owned by HAL DMA.
+<span></span> *          Recovery flags block new EXTI transfers while the worker performs blocking FIFO
+<span></span> *          resynchronization.
+<span></span> */
+<span></span>static volatile bool     initialized_      = false;
+<span></span>static volatile uint8_t  filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
+<span></span>static volatile uint32_t completion_order_ = 0U;
+<span></span>
+<span></span>// Measure silence from arming or the last accepted watermark, including before the first sample.
+<span></span>static volatile uint32_t watermark_reference_us_;
+<span></span>static volatile bool     silence_reported_;
+<span></span>
+<span></span>static uint32_t published_sequence_  = 0U;
+<span></span>static bool     latest_sample_valid_ = false;
+<span></span>
+<span></span>static bool     previous_timestamp_valid_ = false;
+<span></span>static uint32_t previous_timestamp_us_    = 0U;
+<span></span>
+<span></span>static volatile bool recovery_requested_  = false;
+<span></span>static volatile bool recovery_in_process_ = false;
+<span></span>static volatile bool fatal_stopped_       = false;
+<span></span>
+<span></span>static volatile uint32_t pending_faults_ = IMU_FAULT_NONE;
+</pre><article><small><a href="#s1">Step 1</a>　Lines 82–107　<a href="#map">↑ Map</a></small><h3>Keep three numbers separate</h3><p>filling_dma_slot_ answers which slot DMA owns, with 0xFF meaning neither. completion_order_ orders completed transfers. published_sequence_ counts accepted publications. A volatile access matters when interrupts can change a field. Protecting a group of updates still requires a critical section.</p><details><summary>After the first timely completion but before publication, what are those three values?</summary>0xFF, 1, 0. Slot 0 remembers order 0 because the assignment at 612 uses post-increment.</details></article></section><div class="end"><b>Try it from memory</b><p>Label the index that means neither slot is filling. Explain why zero cannot mean empty.</p><a class="button" href="#s2">Next step → 2 · Protect shared fields and read time</a></div><div class="intro" id="s2"><small>STEP 2 OF 12　</small><progress value="2" max="12"></progress><h2>Protect shared fields and read time</h2><p>Take the shared fields from <a href="#s1">step 1</a>. An interrupt could change one halfway through a worker update. Write the save and restore pair first.</p><p><b>What this prepares</b>　MaskInt1 and EnableInt1 reuse that pair. Init needs the pin check. Both interrupts and the worker need NowUs.</p></div><section id="L108"><pre style="--start:107"><span></span>
+<span></span>/* =====================================================================
+<span></span> *  CRITICAL SECTIONS, INTERRUPT CONTROL AND TIMEBASE
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>/**
+<span></span> * @brief   Save PRIMASK and temporarily disable maskable interrupts.
+<span></span> *          The returned value preserves nesting: IMU_ACQ_ExitCritical() restores the caller&#x27;s
+<span></span> *          previous interrupt state instead of enabling interrupts unconditionally. Keep protected
+<span></span> *          regions short and non-blocking.
+<span></span> * @return  PRIMASK value that must be passed to IMU_ACQ_ExitCritical().
+<span></span> */
+<span></span>static uint32_t
+<span></span>IMU_ACQ_EnterCritical(void)
+<span></span>{
+<span></span>    uint32_t _primask = __get_PRIMASK();
+<span></span>    __disable_irq();
+<span></span>    __DMB();
+<span></span>    return _primask;
+<span></span>}
+<span></span>
+<span></span>/**
+<span></span> * @brief   Restore the interrupt state saved by IMU_ACQ_EnterCritical().
+<span></span> *          A data-memory barrier completes shared-state accesses before PRIMASK is restored.
+<span></span> * @param   primask  Saved PRIMASK value returned by IMU_ACQ_EnterCritical().
+<span></span> */
+<span></span>static void
+<span></span>IMU_ACQ_ExitCritical(uint32_t primask)
+<span></span>{
+<span></span>    __DMB();
+<span></span>    __set_PRIMASK(primask);
+<span></span>}
+</pre><article><small><a href="#s2">Step 2</a>　Lines 108–139　<a href="#map">↑ Map</a></small><h3>Read these two functions as a pair</h3><p>At 123 save the old interrupt mask. Disable maskable interrupts and issue a memory ordering barrier. The return value is the saved mask. Exit uses another barrier and restores that exact value. Look for a matching exit on every return path.</p><details><summary>What if interrupts were already disabled on entry?</summary>The saved mask preserves that condition. Unconditionally enabling interrupts would undo the outer caller’s protection.</details><details class="graph"><summary>Function connections · EnterCritical, ExitCritical</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>EnterCritical</b><br>Calls → None in this file<br>Called by ← <a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L403">4 · TakeOldestReadySlot</a>　<a href="#L437">5 · ReleaseSlot</a>　<a href="#L489">6 · On_EXTI</a>　<a href="#L582">7 · On_SPI_DMA_Complete</a>　<a href="#L619">7 · On_SPI_DMA_Error</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a>　<a href="#L919">10 · Publish</a>　<a href="#L960">11 · ProcessNextBatch</a>　<a href="#L1024">12 · ReadLatestSample</a>　<a href="#L1071">12 · GetStatus</a></p><p><b>ExitCritical</b><br>Calls → None in this file<br>Called by ← <a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L403">4 · TakeOldestReadySlot</a>　<a href="#L437">5 · ReleaseSlot</a>　<a href="#L489">6 · On_EXTI</a>　<a href="#L582">7 · On_SPI_DMA_Complete</a>　<a href="#L619">7 · On_SPI_DMA_Error</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a>　<a href="#L919">10 · Publish</a>　<a href="#L960">11 · ProcessNextBatch</a>　<a href="#L1024">12 · ReadLatestSample</a>　<a href="#L1071">12 · GetStatus</a></p></details></article></section><section id="L140"><pre style="--start:139"><span></span>
+<span></span>/**
+<span></span> * @brief   Mask the configured ICM42688 INT1 EXTI line without changing its pending bit.
+<span></span> *          Recovery clears stale pending state explicitly before the line is enabled again.
+<span></span> */
+<span></span>static void
+<span></span>IMU_ACQ_EXTI_MaskInt1(void)
+<span></span>{
+<span></span>    const uint32_t _exti_line = (uint32_t)acq_config_.int1_gpio_pin;
+<span></span>
+<span></span>    uint32_t _primask = IMU_ACQ_EnterCritical();
+<span></span>    EXTI-&gt;IMR &amp;= ~_exti_line;
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>}
+<span></span>
+<span></span>/**
+<span></span> * @brief   Enable the configured ICM42688 INT1 EXTI line.
+<span></span> *          The caller must establish consistent software, sensor FIFO, and pending-interrupt state
+<span></span> *          before unmasking the line.
+<span></span> */
+<span></span>static void
+<span></span>IMU_ACQ_EXTI_EnableInt1(void)
+<span></span>{
+<span></span>    const uint32_t _exti_line = (uint32_t)acq_config_.int1_gpio_pin;
+<span></span>    uint32_t       _primask   = IMU_ACQ_EnterCritical();
+<span></span>    EXTI-&gt;IMR |= _exti_line;
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>}
+</pre><article><small><a href="#s2">Step 2</a>　Lines 140–167　<a href="#map">↑ Map</a></small><h3>Change one bit and preserve its neighbors</h3><p>IMR is the external interrupt mask register. Suppose its low bits are 1111 and the pin mask is 0010. Complement the mask and AND to obtain 1101. OR with 0010 to restore 1111. Each operation reads, changes and writes the register.</p><details><summary>Why protect those short expressions?</summary>Another update between the read and write could be lost. The critical section covers that interval.</details><details class="graph"><summary>Function connections · EXTI_MaskInt1, EXTI_EnableInt1</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>EXTI_MaskInt1</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a><br>Called by ← <a href="#L239">3 · Init</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a></p><p><b>EXTI_EnableInt1</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a><br>Called by ← <a href="#L239">3 · Init</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a></p></details></article></section><section id="L168"><pre style="--start:167"><span></span>
+<span></span>/**
+<span></span> * @brief   Read the dedicated free-running 1 MHz timer.
+<span></span> *          The uint32_t result naturally wraps; elapsed-time calculations use unsigned
+<span></span> *          subtraction so intervals remain valid across one timer rollover.
+<span></span> * @return  Current timer count in microseconds.
+<span></span> */
+<span></span>static uint32_t
+<span></span>IMU_ACQ_NowUs(void)
+<span></span>{
+<span></span>    return (uint32_t)__HAL_TIM_GET_COUNTER(acq_config_.htim_us);
+<span></span>}
+<span></span>
+<span></span>/* =====================================================================
+<span></span> *  SENSOR INITIALIZATION AND CALIBRATION
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>/**
+<span></span> * @brief   Check whether a HAL GPIO mask represents exactly one physical pin.
+<span></span> *          Zero and multi-bit masks are rejected because EXTI and chip-select ownership require an
+<span></span> *          unambiguous line.
+<span></span> * @param   pin  HAL GPIO pin mask to validate.
+<span></span> * @return  true when exactly one bit is set, otherwise false.
+<span></span> */
+<span></span>static bool
+<span></span>IMU_ACQ_IsSingleGpioPin(uint16_t pin)
+<span></span>{
+<span></span>    return (pin != 0U) &amp;&amp; ((pin &amp; (uint16_t)(pin - 1U)) == 0U);
+<span></span>}
+</pre><article><small><a href="#s2">Step 2</a>　Lines 168–196　<a href="#map">↑ Map</a></small><h3>Read a clock and validate a mask</h3><p>The timer is configured elsewhere to count once per microsecond. The pin test uses short-circuit AND. For 8, binary 1000 AND 0111 is zero. For 12, 1100 AND 1011 leaves 1000.</p><details><summary>Why explicitly reject zero?</summary>Zero has no selected pin and would also give zero after the AND.</details><details class="graph"><summary>Function connections · NowUs, IsSingleGpioPin</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>NowUs</b><br>Calls → None in this file<br>Called by ← <a href="#L239">3 · Init</a>　<a href="#L489">6 · On_EXTI</a>　<a href="#L575">5 · DmaExpiredLocked</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a>　<a href="#L919">10 · Publish</a>　<a href="#L1024">12 · ReadLatestSample</a></p><p><b>IsSingleGpioPin</b><br>Calls → None in this file<br>Called by ← <a href="#L239">3 · Init</a></p></details></article></section><div class="end"><b>Try it from memory</b><p>Write the two critical-section helpers together. Explain why an exit needs the value returned by entry.</p><a href="#s1">← Previous step</a><a class="button" href="#s3">Next step → 3 · Prepare the first interrupt</a></div><div class="intro" id="s3"><small>STEP 3 OF 12　</small><progress value="3" max="12"></progress><h2>Prepare the first interrupt</h2><p>Use the two empty slots and the helpers from <a href="#s2">step 2</a>. Follow the configuration from the task into Init.</p><p><b>What this prepares</b>　Init stores the configuration and gyro bias. On_EXTI reads the pin and timer. DecodeAndAverage later reads the bias. Neither needs to call Init itself.</p></div><section id="L197"><pre style="--start:196"><span></span>
+<span></span>/**
+<span></span> * @brief   Estimate startup gyroscope bias while the vehicle is stationary.
+<span></span> *          Raw samples are spaced by 1 ms to avoid repeatedly reading the same sensor update, then
+<span></span> *          averaged into icm42688_offset_raw_. Motion during this blocking startup procedure
+<span></span> *          becomes calibration error.
+<span></span> * @param   sampleCounts  Number of raw samples to collect; valid range is 1 through 10000.
+<span></span> * @return  true when every sample is read and the bias is stored, otherwise false.
+<span></span> */
+<span></span>static bool
+<span></span>IMU_ACQ_CalibrateGyroBias(uint16_t sampleCounts)
+<span></span>{
+<span></span>    if (sampleCounts == 0U || sampleCounts &gt; 10000U)
+<span></span>        return false;
+<span></span>
+<span></span>    int32_t _gyro_sum[3] = {0, 0, 0};
+<span></span>
+<span></span>    for (uint16_t i = 0U; i &lt; sampleCounts; i++) {
+<span></span>        ICM42688_Raw_t _raw = {0}; // Clear the destination before each startup sample read
+<span></span>
+<span></span>        if (!ICM42688_Get_Temp_Accel_Gyro_Raw(&amp;icm42688_handle_, &amp;_raw)) {
+<span></span>            return false;
+<span></span>        }
+<span></span>        for (uint8_t axis = 0U; axis &lt; 3U; axis++) {
+<span></span>            _gyro_sum[axis] += _raw.raw_gyro[axis];
+<span></span>        }
+<span></span>        // Startup-only delay prevents consecutive reads from averaging the same sensor update
+<span></span>        // repeatedly
+<span></span>        HAL_Delay(1U);
+<span></span>    }
+<span></span>
+<span></span>    memset(&amp;icm42688_offset_raw_, 0, sizeof(icm42688_offset_raw_));
+<span></span>    for (uint8_t axis = 0U; axis &lt; 3U; axis++) {
+<span></span>        icm42688_offset_raw_.offset_raw_gyro[axis] = (int32_t)(_gyro_sum[axis] / (int32_t)sampleCounts);
+<span></span>    }
+<span></span>
+<span></span>    /**
+<span></span>     * @todo    Accel startup bias is intentionally left at zero. Estimating it correctly requires
+<span></span>     *          known board orientation and proper six-position calibration.
+<span></span>     */
+<span></span>    return true;
+<span></span>}
+</pre><article><small><a href="#s3">Step 3</a>　Lines 197–238　<a href="#map">↑ Map</a></small><h3>Follow just the X axis</h3><p>Imagine three raw X readings 9, 11, 12. The outer loop reads three structs. Each inner loop visits axis 0 once. Its sum goes 0 → 9 → 20 → 32. Integer division stores 10. The real call requests 200 readings. The sensor must stay still for this mean to represent bias.</p><details><summary>If the second read fails, does the function store a partial mean?</summary>No. The return precedes the offset writes. Init records a calibration failure.</details><details class="graph"><summary>Function connections · CalibrateGyroBias</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>CalibrateGyroBias</b><br>Calls → None in this file<br>Called by ← <a href="#L239">3 · Init</a></p></details></article></section><section id="L239"><pre style="--start:238"><span></span>
+<span></span>/**
+<span></span> * @brief   Configure ICM42688 interrupt timing for operation above 4 kHz.
+<span></span> *          The selected INT_CONFIG1 values lengthen the pulse, prevent early deassertion, and
+<span></span> *          disable asynchronous reset behavior as required by the high-ODR interrupt path.
+<span></span> * @return  true when INT_CONFIG1 is updated successfully, otherwise false.
+<span></span> */
+<span></span>static bool
+<span></span>IMU_ACQ_Config_HighOdrInterruptTiming(void)
+<span></span>{
+<span></span>    return ICM42688_Set_INT_CONFIG1(&amp;icm42688_handle_, false, true, true);
+<span></span>}
+<span></span>
+<span></span>bool
+<span></span>IMU_ACQ_Init(const IMU_ACQ_Config_t *pAcqConfig)
+<span></span>{
+<span></span>    if (initialized_ || fatal_stopped_) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    if (!pAcqConfig || (!pAcqConfig-&gt;hspi) || (!pAcqConfig-&gt;cs_port) || (!pAcqConfig-&gt;htim_us) ||
+<span></span>        (!pAcqConfig-&gt;hspi-&gt;hdmarx) || (!pAcqConfig-&gt;hspi-&gt;hdmatx) ||
+<span></span>        (!IMU_ACQ_IsSingleGpioPin(pAcqConfig-&gt;cs_pin)) ||
+<span></span>        (!IMU_ACQ_IsSingleGpioPin(pAcqConfig-&gt;int1_gpio_pin)) ||
+<span></span>        (pAcqConfig-&gt;hspi-&gt;hdmarx-&gt;Init.Mode != DMA_NORMAL) ||
+<span></span>        (pAcqConfig-&gt;hspi-&gt;hdmatx-&gt;Init.Mode != DMA_NORMAL)) {
+<span></span>        status_.failure = IMU_ACQ_FAILURE_CONFIG;
+<span></span>        return false;
+<span></span>    }
+</pre><article><small><a href="#s3">Step 3</a>　Lines 239–267　<a href="#map">↑ Map</a></small><h3>Decode the wall of conditions</h3><p>Line 249 delegates the timing settings to the driver. In Init, read each OR as another reason to reject the input. C stops evaluating at the first true condition. With a null configuration the first test succeeds, so the following pointer accesses never run.</p><details><summary>What protects the later access to hdmarx then Init.Mode?</summary>The earlier tests reject a missing configuration, SPI handle or receive DMA handle before reaching that expression.</details><details class="graph"><summary>Function connections · Config_HighOdrInterruptTiming, Init</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>Config_HighOdrInterruptTiming</b><br>Calls → None in this file<br>Called by ← <a href="#L239">3 · Init</a></p><p><b>Init</b><br>Calls → <a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L168">2 · NowUs</a>　<a href="#L168">2 · IsSingleGpioPin</a>　<a href="#L197">3 · CalibrateGyroBias</a>　<a href="#L239">3 · Config_HighOdrInterruptTiming</a><br>Called by ← None in this file</p></details></article></section><section id="L268"><pre style="--start:267"><span></span>
+<span></span>    // Clear module-owned structs before copying configuration or exposing initialized state
+<span></span>    memset(&amp;icm42688_handle_, 0, sizeof(icm42688_handle_));
+<span></span>    memset(&amp;icm42688_offset_raw_, 0, sizeof(icm42688_offset_raw_));
+<span></span>    memset(&amp;acq_config_, 0, sizeof(acq_config_));
+<span></span>    memset(dma_slot_, 0, sizeof(dma_slot_));
+<span></span>    memset(&amp;latest_sample_, 0, sizeof(latest_sample_));
+<span></span>    memset((void *)&amp;status_, 0, sizeof(status_));
+<span></span>
+<span></span>    // Reset lifecycle, slot ownership, ordering, fault, publication, and recovery state
+<span></span>    initialized_      = false;
+<span></span>    filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
+<span></span>    completion_order_ = 0U;
+<span></span>
+<span></span>    published_sequence_  = 0U;
+<span></span>    latest_sample_valid_ = false;
+<span></span>
+<span></span>    previous_timestamp_valid_ = false;
+<span></span>    previous_timestamp_us_    = 0U;
+<span></span>
+<span></span>    recovery_requested_  = false;
+<span></span>    recovery_in_process_ = false;
+<span></span>
+<span></span>    pending_faults_ = IMU_FAULT_NONE;
+<span></span>
+<span></span>    // Mark every zeroed DMA slot explicitly FREE before interrupts can reserve one
+<span></span>    for (uint8_t i = 0U; i &lt; IMU_ACQ_DMA_SLOT_COUNT; i++) {
+<span></span>        dma_slot_[i].state = IMU_DMA_SLOT_FREE;
+<span></span>    }
+<span></span>
+<span></span>    // Copy the validated hardware configuration; the pointed-to HAL objects must remain valid
+<span></span>    // after return
+<span></span>    acq_config_ = *pAcqConfig;
+</pre><article><small><a href="#s3">Step 3</a>　Lines 268–300　<a href="#map">↑ Map</a></small><h3>Reset objects, then copy the configuration</h3><p>memset writes bytes. The explicit assignments establish meaningful initial values such as the invalid index. At 300 the star on the right reads the caller’s struct. The SPI and timer fields are pointers, so the copied configuration still refers to the same peripherals.</p><details><summary>Why would clearing the filling index to zero cause trouble?</summary>Zero names a valid slot. The interrupt handler would think DMA was already active.</details><details class="graph"><summary>Function connections · Init</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>Init</b><br>Calls → <a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L168">2 · NowUs</a>　<a href="#L168">2 · IsSingleGpioPin</a>　<a href="#L197">3 · CalibrateGyroBias</a>　<a href="#L239">3 · Config_HighOdrInterruptTiming</a><br>Called by ← None in this file</p></details></article></section><section id="L301"><pre style="--start:300"><span></span>
+<span></span>    // Mask MCU INT1 EXTI
+<span></span>    IMU_ACQ_EXTI_MaskInt1();
+<span></span>
+<span></span>    __HAL_TIM_SET_COUNTER(acq_config_.htim_us, 0U);          // Establish the acq timestamp epoch
+<span></span>    if (HAL_TIM_Base_Start(acq_config_.htim_us) != HAL_OK) { // Start free-running 1 MHz timebase
+<span></span>        status_.failure = IMU_ACQ_FAILURE_TIMER;
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    icm42688_handle_.spi_config.hspi    = acq_config_.hspi;
+<span></span>    icm42688_handle_.spi_config.cs_port = acq_config_.cs_port;
+<span></span>    icm42688_handle_.spi_config.cs_pin  = acq_config_.cs_pin;
+<span></span>
+<span></span>    IMU_ACQ_Failure_t stage = IMU_ACQ_FAILURE_SENSOR;
+<span></span>    if (!ICM42688_Init(&amp;icm42688_handle_)) {
+<span></span>        goto init_failed;
+<span></span>    }
+<span></span>
+<span></span>    stage = IMU_ACQ_FAILURE_CALIBRATION;
+<span></span>    if (!IMU_ACQ_CalibrateGyroBias(IMU_GYRO_CALIBRATION_SAMPLE_COUNT)) {
+<span></span>        goto init_failed;
+<span></span>    }
+<span></span>
+</pre><article><small><a href="#s3">Step 3</a>　Lines 301–324　<a href="#map">↑ Map</a></small><h3>Follow a failed call</h3><p>Mask the sensor line before starting the timer. A failed timer start returns immediately. After the timer starts, stage records what the next operation is trying to do. A failed driver call jumps to the common cleanup at 359.</p><details><summary>If the gyro read fails, what does stage contain?</summary>FAILURE_CALIBRATION. The jump skips the later assignment for FIFO setup.</details><details class="graph"><summary>Function connections · Init</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>Init</b><br>Calls → <a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L168">2 · NowUs</a>　<a href="#L168">2 · IsSingleGpioPin</a>　<a href="#L197">3 · CalibrateGyroBias</a>　<a href="#L239">3 · Config_HighOdrInterruptTiming</a><br>Called by ← None in this file</p></details></article></section><section id="L325"><pre style="--start:324"><span></span>    stage = IMU_ACQ_FAILURE_FIFO_SETUP;
+<span></span>    // Configure interrupt timing, FIFO watermark, and a clean FIFO before exposing threshold
+<span></span>    // events on INT1
+<span></span>    if (!ICM42688_Set_Int1_FIFO_Threshold_Enable(&amp;icm42688_handle_, false) ||
+<span></span>        !ICM42688_Set_Int1_DataReady_Enable(&amp;icm42688_handle_, false) ||
+<span></span>        !ICM42688_Set_Int1_FIFO_Full_Enable(&amp;icm42688_handle_, false) ||
+<span></span>        !ICM42688_Set_Int1_ResetDone_Enable(&amp;icm42688_handle_, false) ||
+<span></span>        !IMU_ACQ_Config_HighOdrInterruptTiming() ||
+<span></span>        !ICM42688_Set_Int1_Config(&amp;icm42688_handle_, INT_ACTIVE_HIGH, INT_PUSH_PULL, INT_PULSED) ||
+<span></span>        !ICM42688_Set_FIFO_Watermark(&amp;icm42688_handle_, IMU_FIFO_WTM_BYTES) ||
+<span></span>        !ICM42688_Set_FIFO_WM_GT_THS(&amp;icm42688_handle_, FIFO_WM_GREATER_THS_REPEAT) ||
+<span></span>        !ICM42688_FIFO_Flush(&amp;icm42688_handle_, true)) {
+<span></span>        goto init_failed;
+<span></span>    }
+<span></span>
+<span></span>    // Remove any stale EXTI event that occurred before or during initialization.
+<span></span>    // Sensor watermark routing is still disabled here
+<span></span>    __HAL_GPIO_EXTI_CLEAR_IT(acq_config_.int1_gpio_pin);
+<span></span>
+<span></span>    // Enable fresh sensor watermark generation
+<span></span>    if (!ICM42688_Set_Int1_FIFO_Threshold_Enable(&amp;icm42688_handle_, true)) {
+<span></span>        goto init_failed;
+<span></span>    }
+<span></span>
+<span></span>    // Software state and sensor routing are now ready for watermark callbacks
+<span></span>    watermark_reference_us_ = IMU_ACQ_NowUs();
+<span></span>    silence_reported_       = false;
+<span></span>    initialized_            = true;
+<span></span>
+<span></span>    // Restore the EXTI line. A fresh pending watermark can now enter the callback while
+<span></span>    // initialized_ is already true
+<span></span>    IMU_ACQ_EXTI_EnableInt1();
+<span></span>    return true;
+<span></span>
+<span></span>init_failed:
+<span></span>    status_.failure = stage;
+<span></span>    (void)HAL_TIM_Base_Stop(acq_config_.htim_us);
+<span></span>    initialized_ = false;
+<span></span>    __HAL_GPIO_EXTI_CLEAR_IT(acq_config_.int1_gpio_pin);
+<span></span>    return false;
+<span></span>}
+</pre><article><small><a href="#s3">Step 3</a>　Lines 325–365　<a href="#map">↑ Map</a></small><h3>Two separate switches</h3><p>The sensor decides whether to signal its INT1 pin. The MCU decides whether to accept that signal. The chained calls stop on the first failure. Success clears stale pending state, enables the sensor threshold, establishes the clock reference and marks the module initialized before unmasking the MCU line.</p><details><summary>Why set initialized_ before line 356?</summary>An interrupt can arrive as soon as the line is enabled. The first check at <a href="#L489">line 489</a> would otherwise ignore it.</details><details class="graph"><summary>Function connections · Init</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>Init</b><br>Calls → <a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L168">2 · NowUs</a>　<a href="#L168">2 · IsSingleGpioPin</a>　<a href="#L197">3 · CalibrateGyroBias</a>　<a href="#L239">3 · Config_HighOdrInterruptTiming</a><br>Called by ← None in this file</p></details></article></section><div class="end"><b>Try it from memory</b><p>List which fields must be valid before enabling the interrupt. Trace a calibration failure.</p><a href="#s2">← Previous step</a><a class="button" href="#s4">Next step → 4 · Choose a buffer</a></div><div class="intro" id="s4"><small>STEP 4 OF 12　</small><progress value="4" max="12"></progress><h2>Choose a buffer</h2><p>Use the state and completion number from <a href="#s1">step 1</a>. Solve two different searches. Find a FREE destination first, then claim the oldest READY result.</p><p><b>What this prepares</b>　On_EXTI needs a free index. ProcessNextBatch needs exclusive access to a completed slot. OrderBefore helps only the second search.</p></div><section id="L366"><pre style="--start:365"><span></span>
+<span></span>/* =====================================================================
+<span></span> *  DMA SLOT OWNERSHIP AND COMPLETION ORDER
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>/**
+<span></span> * @brief   Find the first DMA slot currently marked FREE.
+<span></span> *          The caller must already hold the acquisition critical section because slot ownership is
+<span></span> *          shared with DMA callbacks and worker processing.
+<span></span> * @return  Free slot index, or IMU_DMA_INVALID_SLOT_IDX when every slot is occupied.
+<span></span> */
+<span></span>static uint8_t
+<span></span>IMU_ACQ_FindFreeSlotLocked(void)
+<span></span>{
+<span></span>    for (uint8_t i = 0; i &lt; IMU_ACQ_DMA_SLOT_COUNT; i++) {
+<span></span>        if (dma_slot_[i].state == IMU_DMA_SLOT_FREE) {
+<span></span>            return i;
+<span></span>        }
+<span></span>    }
+<span></span>    return IMU_DMA_INVALID_SLOT_IDX;
+<span></span>}
+<span></span>
+<span></span>/**
+<span></span> * @brief   Determine whether one completion order occurred before another across uint32_t wrap.
+<span></span> *          Signed modular comparison preserves the correct order without resetting the free-running
+<span></span> *          completion counter.
+<span></span> * @param   first   Completion order being tested as the older value.
+<span></span> * @param   second  Completion order being tested as the newer value.
+<span></span> * @return  true when first occurred before second, otherwise false.
+<span></span> * @note    The values must be separated by fewer than 2^31 completions. With only two DMA slots,
+<span></span> *          this condition is satisfied for all simultaneously comparable slots.
+<span></span> */
+<span></span>static bool
+<span></span>IMU_ACQ_OrderBefore(uint32_t first, uint32_t second)
+<span></span>{
+<span></span>    return ((int32_t)(first - second) &lt; 0);
+<span></span>}
+</pre><article><small><a href="#s4">Step 4</a>　Lines 366–402　<a href="#map">↑ Map</a></small><h3>Search by state, compare by age</h3><p>The first helper returns the first FREE index. The second compares completion numbers. On this target, 0xFFFFFFFF minus zero becomes −1 when interpreted as signed. That puts the previous completion before zero across wrap for nearby orders.</p><details><summary>Must the two buffers alternate?</summary>No. If slot 0 is already free at each interrupt, the scan can choose it repeatedly.</details><details class="graph"><summary>Function connections · FindFreeSlotLocked, OrderBefore</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>FindFreeSlotLocked</b><br>Calls → None in this file<br>Called by ← <a href="#L489">6 · On_EXTI</a></p><p><b>OrderBefore</b><br>Calls → None in this file<br>Called by ← <a href="#L403">4 · TakeOldestReadySlot</a></p></details></article></section><section id="L403"><pre style="--start:402"><span></span>
+<span></span>/**
+<span></span> * @brief   Claim the oldest completed DMA slot waiting for worker processing.
+<span></span> *          READY slots are compared with wraparound-safe completion ordering, and the selected slot
+<span></span> *          is changed to PROCESSING inside the same critical section so recovery or another worker
+<span></span> *          cannot claim it.
+<span></span> * @return  Claimed slot index, or IMU_DMA_INVALID_SLOT_IDX when no slot is ready.
+<span></span> */
+<span></span>static uint8_t
+<span></span>IMU_ACQ_TakeOldestReadySlot(void)
+<span></span>{
+<span></span>    uint8_t  _selected_slot = IMU_DMA_INVALID_SLOT_IDX;
+<span></span>    uint32_t _primask       = IMU_ACQ_EnterCritical();
+<span></span>
+<span></span>    {
+<span></span>        for (uint8_t i = 0; i &lt; IMU_ACQ_DMA_SLOT_COUNT; i++) {
+<span></span>            // Consider only completed slots that have not already been claimed by the worker
+<span></span>            if (dma_slot_[i].state == IMU_DMA_SLOT_READY) {
+<span></span>                if ((_selected_slot == IMU_DMA_INVALID_SLOT_IDX) ||
+<span></span>                    (IMU_ACQ_OrderBefore(dma_slot_[i].completion_order,
+<span></span>                                         dma_slot_[_selected_slot].completion_order))) {
+<span></span>                    _selected_slot = i; // Track the oldest READY slot found so far
+<span></span>                }
+<span></span>            }
+<span></span>        }
+<span></span>
+<span></span>        if (_selected_slot != IMU_DMA_INVALID_SLOT_IDX) {
+<span></span>            dma_slot_[_selected_slot].state = IMU_DMA_SLOT_PROCESSING;
+<span></span>        }
+<span></span>    }
+<span></span>
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>    return _selected_slot;
+<span></span>}
+</pre><article><small><a href="#s4">Step 4</a>　Lines 403–436　<a href="#map">↑ Map</a></small><h3>Step into the worker’s selection</h3><p>At 986 the worker calls this function. Start with selected = 255. Slot 0 is READY. The left side of the OR is true, so the comparison that would index slot 255 is skipped. Slot 1 is FREE. The protected assignment claims slot 0. Return to <a href="#L984">line 984</a>.</p><details><summary>If both are READY with orders 9 and 8 respectively, what changes?</summary>Slot 1 replaces slot 0 as the candidate. Only slot 1 becomes PROCESSING. Slot 0 remains READY.</details><details class="graph"><summary>Function connections · TakeOldestReadySlot</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>TakeOldestReadySlot</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L366">4 · OrderBefore</a><br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><div class="end"><b>Try it from memory</b><p>Draw READY slots with orders 9 and 8. Show which state changes when the worker claims one.</p><a href="#s3">← Previous step</a><a class="button" href="#s5">Next step → 5 · Prepare for failures</a></div><div class="intro" id="s5"><small>STEP 5 OF 12　</small><progress value="5" max="12"></progress><h2>Prepare for failures</h2><p>Use the timer and protected fields. Build the small helpers before the interrupt handlers that depend on them.</p><p><b>What this prepares</b>　A recovery request sets a flag. RunRecoveryIfNeeded reads it later. The timeout helper is shared by the completion callback and the worker.</p></div><section id="L437"><pre style="--start:436"><span></span>
+<span></span>/**
+<span></span> * @brief   Return one processed or rejected DMA slot to the FREE state.
+<span></span> *          The state change is protected because a later EXTI callback may immediately reserve the
+<span></span> *          released slot.
+<span></span> * @param   slotIndex  Index of a valid slot previously claimed for processing.
+<span></span> */
+<span></span>static void
+<span></span>IMU_ACQ_ReleaseSlot(uint8_t slotIndex)
+<span></span>{
+<span></span>    uint32_t _primask          = IMU_ACQ_EnterCritical();
+<span></span>    dma_slot_[slotIndex].state = IMU_DMA_SLOT_FREE;
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>}
+<span></span>
+<span></span>/* =====================================================================
+<span></span> *  FAULT TRACKING AND RECOVERY REQUESTS
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>/**
+<span></span> * @brief   Request acquisition recovery, latch fault bits, and immediately mask IMU INT1 EXTI.
+<span></span> *          Masking at the same time as the state update prevents another watermark from starting a
+<span></span> *          transfer before the worker services the recovery request.
+<span></span> * @param   fault  IMU_Fault_t bit mask to OR into pending_faults_.
+<span></span> * @warning The caller must already hold the acquisition critical section; this helper does not
+<span></span> *          save or restore PRIMASK itself.
+<span></span> */
+<span></span>static void
+<span></span>IMU_ACQ_RecoveryRequestedLocked(uint32_t fault)
+<span></span>{
+<span></span>    pending_faults_ |= fault;
+<span></span>    latest_sample_valid_ = false;
+<span></span>    recovery_requested_  = true;
+<span></span>    EXTI-&gt;IMR &amp;= ~(uint32_t)acq_config_.int1_gpio_pin;
+<span></span>}
+</pre><article><small><a href="#s5">Step 5</a>　Lines 437–471　<a href="#map">↑ Map</a></small><h3>Release and request are different actions</h3><p>ReleaseSlot acquires its own protection. RecoveryRequestedLocked expects the caller to hold it. Bitwise OR remembers multiple causes. Invalidating the latest copy prevents readers from seeing it during recovery. Masking the pin prevents fresh requests.</p><details><summary>Does requesting recovery flush the FIFO here?</summary>No. The worker performs that slower operation at <a href="#L762">line 762</a>.</details><details class="graph"><summary>Function connections · ReleaseSlot, RecoveryRequestedLocked</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>ReleaseSlot</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a><br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p><p><b>RecoveryRequestedLocked</b><br>Calls → None in this file<br>Called by ← <a href="#L472">5 · CheckSilenceLocked</a>　<a href="#L489">6 · On_EXTI</a>　<a href="#L582">7 · On_SPI_DMA_Complete</a>　<a href="#L619">7 · On_SPI_DMA_Error</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a>　<a href="#L919">10 · Publish</a>　<a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><section id="L472"><pre style="--start:471"><span></span>
+<span></span>/**
+<span></span> * @brief   Request one recovery per silent interval, including when a late edge wakes us first.
+<span></span> * @warning Caller holds the critical section and has ruled out active DMA and pending recovery.
+<span></span> */
+<span></span>static bool
+<span></span>IMU_ACQ_CheckSilenceLocked(uint32_t now_us)
+<span></span>{
+<span></span>    if (silence_reported_ || now_us - watermark_reference_us_ &lt; IMU_WATERMARK_TIMEOUT_US) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    silence_reported_ = true;
+<span></span>    status_.watermark_timeout_count++;
+<span></span>    IMU_ACQ_RecoveryRequestedLocked(IMU_FAULT_WATERMARK_TIMEOUT);
+<span></span>    return true;
+<span></span>}
+</pre><article><small><a href="#s5">Step 5</a>　Lines 472–488　<a href="#map">↑ Map</a></small><h3>Recognize a quiet sensor once</h3><p>With a reference of 1000 and now 1999, elapsed time is 999. The early return wins. At 2000 the comparison becomes false. Provided silence was not already reported, the code counts the timeout and requests recovery.</p><details><summary>What makes the next ordinary watermark able to clear silence_reported_?</summary>While the flag is set this helper returns false. The accepted watermark path at <a href="#L540">line 540</a> resets it.</details><details class="graph"><summary>Function connections · CheckSilenceLocked</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>CheckSilenceLocked</b><br>Calls → <a href="#L437">5 · RecoveryRequestedLocked</a><br>Called by ← <a href="#L489">6 · On_EXTI</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a></p></details></article></section><section id="L575"><pre style="--start:574"><span></span>
+<span></span>// Both the callback and worker check the same deadline while holding the slot lock.
+<span></span>static bool
+<span></span>IMU_ACQ_DmaExpiredLocked(uint8_t slot)
+<span></span>{
+<span></span>    return IMU_ACQ_NowUs() - dma_slot_[slot].irq_timestamp_us &gt;= IMU_DMA_TIMEOUT_US;
+<span></span>}
+</pre><article><small><a href="#s5">Step 5</a>　Lines 575–581　<a href="#map">↑ Map</a></small><h3>Measure from the interrupt</h3><p>The index selects the timestamp saved at 543. With an IRQ at 1000, a check at 1499 gives false. At 1500 the inclusive comparison gives true.</p><details><summary>Why use subtraction?</summary>Unsigned subtraction gives elapsed ticks across a counter wrap for these short intervals.</details><details class="graph"><summary>Function connections · DmaExpiredLocked</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>DmaExpiredLocked</b><br>Calls → <a href="#L168">2 · NowUs</a><br>Called by ← <a href="#L582">7 · On_SPI_DMA_Complete</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a></p></details></article></section><div class="end"><b>Try it from memory</b><p>Explain why a request can invalidate a sample immediately while the slower cleanup waits.</p><a href="#s4">← Previous step</a><a class="button" href="#s6">Next step → 6 · Reserve a slot and start DMA</a></div><div class="intro" id="s6"><small>STEP 6 OF 12　</small><progress value="6" max="12"></progress><h2>Reserve a slot and start DMA</h2><p>Now combine <a href="#s2">steps 2</a> through 5. Assume a matching interrupt at 1000 µs, the previous reference at 750 and two FREE slots.</p><p><b>What this prepares</b>　Slot 0 becomes ACTIVE. Its index and timestamp survive the return. Hardware eventually triggers a separate callback in <a href="#s7">step 7</a>.</p></div><section id="L489"><pre style="--start:488"><span></span>
+<span></span>/* =====================================================================
+<span></span> *  WATERMARK AND SPI DMA CALLBACKS
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>IMU_ACQ_EXTI_Result_t
+<span></span>IMU_ACQ_On_EXTI(uint16_t gpio_pin)
+<span></span>{
+<span></span>    if (!initialized_ || gpio_pin != acq_config_.int1_gpio_pin) {
+<span></span>        return IMU_ACQ_EXTI_IGNORED;
+<span></span>    }
+<span></span>
+<span></span>    // Capture the watermark edge time before bookkeeping to minimize timestamp jitter
+<span></span>    const uint32_t _irq_timestamp_us = IMU_ACQ_NowUs();
+<span></span>    status_.exti_count++;
+<span></span>
+<span></span>    uint32_t _primask = IMU_ACQ_EnterCritical();
+<span></span>
+<span></span>    // Recovery owns or will soon own the SPI/FIFO timeline; do not admit another DMA
+<span></span>    // transaction
+<span></span>    if (recovery_requested_ || recovery_in_process_) {
+<span></span>        IMU_ACQ_ExitCritical(_primask);
+<span></span>        return IMU_ACQ_EXTI_RECOVERY_REQUESTED;
+<span></span>    }
+</pre><article><small><a href="#s6">Step 6</a>　Lines 489–512　<a href="#map">↑ Map</a></small><h3>Enter at 1000 µs</h3><p>Assume a matching pin and a watermark reference of 750. Capture the timestamp before choosing a buffer. The event counter increments even if a later check rejects the transfer. Follow each return after entering the critical section back to its corresponding exit.</p><details><summary>Does exti_count always equal dma_start_count?</summary>No. An accepted pin event can still encounter recovery or occupied buffers.</details><details class="graph"><summary>Function connections · On_EXTI</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>On_EXTI</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L168">2 · NowUs</a>　<a href="#L366">4 · FindFreeSlotLocked</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L472">5 · CheckSilenceLocked</a><br>Called by ← None in this file</p></details></article></section><section id="L513"><pre style="--start:512"><span></span>
+<span></span>    // A second watermark arrived before the previous DMA completed, so FIFO batch timing is no
+<span></span>    // longer trusted
+<span></span>    if (filling_dma_slot_ != IMU_DMA_INVALID_SLOT_IDX) {
+<span></span>        status_.exti_while_dma_active_count++; // The previous watermark&#x27;s DMA slot is still
+<span></span>                                               // being filled
+<span></span>
+<span></span>        IMU_ACQ_RecoveryRequestedLocked((uint32_t)IMU_FAULT_EXTI_WHILE_DMA_ACTIVE);
+<span></span>        IMU_ACQ_ExitCritical(_primask);
+<span></span>        return IMU_ACQ_EXTI_RECOVERY_REQUESTED;
+<span></span>    }
+<span></span>
+<span></span>    if (IMU_ACQ_CheckSilenceLocked(_irq_timestamp_us)) {
+<span></span>        IMU_ACQ_ExitCritical(_primask);
+<span></span>        return IMU_ACQ_EXTI_RECOVERY_REQUESTED;
+<span></span>    }
+<span></span>
+<span></span>    // Both slots occupied means this watermark cannot be drained on schedule; request timeline
+<span></span>    // resynchronization
+<span></span>    const uint8_t _free_slot_index = IMU_ACQ_FindFreeSlotLocked();
+<span></span>    if (_free_slot_index == IMU_DMA_INVALID_SLOT_IDX) {
+<span></span>        status_.no_free_dma_slot_count++;
+<span></span>        IMU_ACQ_RecoveryRequestedLocked((uint32_t)IMU_FAULT_NO_FREE_DMA_SLOT);
+<span></span>        IMU_ACQ_ExitCritical(_primask);
+<span></span>        return IMU_ACQ_EXTI_RECOVERY_REQUESTED;
+<span></span>    }
+<span></span>
+</pre><article><small><a href="#s6">Step 6</a>　Lines 513–539　<a href="#map">↑ Map</a></small><h3>Three ways the request can fail</h3><p>Trace the conditions in order. DMA idle means the first branch is skipped. Elapsed time 250 is below 1000. FindFreeSlotLocked returns 0. The invalid-index branch is skipped. If both slots were READY the last branch would run.</p><details><summary>What if slot 0 is ACTIVE and slot 1 is FREE?</summary>The earlier active-transfer check wins. The second array cannot make the same SPI peripheral perform two simultaneous transfers.</details><details class="graph"><summary>Function connections · On_EXTI</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>On_EXTI</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L168">2 · NowUs</a>　<a href="#L366">4 · FindFreeSlotLocked</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L472">5 · CheckSilenceLocked</a><br>Called by ← None in this file</p></details></article></section><section id="L540"><pre style="--start:539"><span></span>    watermark_reference_us_                      = _irq_timestamp_us;
+<span></span>    silence_reported_                            = false;
+<span></span>    dma_slot_[_free_slot_index].state            = IMU_DMA_SLOT_ACTIVE;
+<span></span>    dma_slot_[_free_slot_index].irq_timestamp_us = _irq_timestamp_us;
+<span></span>    filling_dma_slot_                            = _free_slot_index;
+<span></span>
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>
+<span></span>    IMU_DMA_Slot_t *pDmaSlot = &amp;dma_slot_[_free_slot_index];
+<span></span>
+<span></span>    /**
+<span></span>     * @note    @c autoBankSelect is false to avoid a blocking SPI write in EXTI context.
+<span></span>     *          This module therefore owns the ICM42688 bus after initialization and keeps the
+<span></span>     *          device in user bank 0 during real-time acquisition.
+<span></span>     */
+<span></span>    if (!ICM42688_ReadRegs_DMA_Start(&amp;icm42688_handle_, ICM42688_UB0_FIFO_DATA, pDmaSlot-&gt;tx,
+<span></span>                                     (uint16_t)sizeof(pDmaSlot-&gt;tx), pDmaSlot-&gt;rx,
+<span></span>                                     (uint16_t)sizeof(pDmaSlot-&gt;rx), IMU_FIFO_WTM_BYTES, false)) {
+<span></span>        _primask = IMU_ACQ_EnterCritical();
+<span></span>
+<span></span>        {
+<span></span>            pDmaSlot-&gt;state   = IMU_DMA_SLOT_FREE;
+<span></span>            filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
+<span></span>            status_.dma_start_error_count++;
+<span></span>
+<span></span>            IMU_ACQ_RecoveryRequestedLocked((uint32_t)IMU_FAULT_DMA_START);
+<span></span>        }
+<span></span>
+<span></span>        IMU_ACQ_ExitCritical(_primask);
+<span></span>        return IMU_ACQ_EXTI_RECOVERY_REQUESTED;
+<span></span>    }
+<span></span>
+<span></span>    status_.dma_start_count++;
+<span></span>    return IMU_ACQ_EXTI_DMA_STARTED;
+<span></span>}
+</pre><article><small><a href="#s6">Step 6</a>　Lines 540–574　<a href="#map">↑ Map</a></small><h3>Read the long call one argument at a time</h3><p>Lines 540–544 reserve slot 0. At 548 the pointer refers to that existing object. The driver receives the device, register, transmit array and capacity, receive array and capacity, payload length and bank-selection option. sizeof sees each full array here. The capacities are 33, the payload is 32. The leading exclamation mark puts failure inside the braces.</p><details><summary>If the call succeeds, can the worker decode immediately?</summary>No. The driver accepted the start. Slot 0 is still ACTIVE. On rejection the code undoes the reservation and records a start fault.</details><details class="graph"><summary>Function connections · On_EXTI</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>On_EXTI</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L168">2 · NowUs</a>　<a href="#L366">4 · FindFreeSlotLocked</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L472">5 · CheckSilenceLocked</a><br>Called by ← None in this file</p></details></article></section><div class="end"><b>Try it from memory</b><p>Write the successful assignments in order. Then undo the reservation for a rejected start.</p><a href="#s5">← Previous step</a><a class="button" href="#s7">Next step → 7 · Finish the transfer</a></div><div class="intro" id="s7"><small>STEP 7 OF 12　</small><progress value="7" max="12"></progress><h2>Finish the transfer</h2><p>At 1040 µs the HAL callback finds the active index left by <a href="#s6">step 6</a>. Use the deadline helper from <a href="#s5">step 5</a>.</p><p><b>What this prepares</b>　Success gives the selector from <a href="#s4">step 4</a> a READY slot. An error prepares a recovery request. The FreeRTOS callback wakes the worker in either handled case.</p></div><section id="L582"><pre style="--start:581"><span></span>
+<span></span>bool
+<span></span>IMU_ACQ_On_SPI_DMA_Complete(SPI_HandleTypeDef *hspi)
+<span></span>{
+<span></span>    if (!initialized_ || (hspi != acq_config_.hspi)) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    // Claim the recorded active slot while interrupts are masked so ownership cannot change
+<span></span>    // mid-callback
+<span></span>    uint32_t _primask = IMU_ACQ_EnterCritical();
+<span></span>
+<span></span>    const uint8_t _active_dma_slot = filling_dma_slot_;
+<span></span>    if (_active_dma_slot == IMU_DMA_INVALID_SLOT_IDX) {
+<span></span>        IMU_ACQ_ExitCritical(_primask);
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    const bool expired = IMU_ACQ_DmaExpiredLocked(_active_dma_slot);
+<span></span>    (void)ICM42688_DMA_End(&amp;icm42688_handle_);
+<span></span>    filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
+<span></span>    status_.dma_complete_count++;
+<span></span>
+<span></span>    if (expired) {
+<span></span>        // HAL has released the bus. Only the worker may flush and rearm the sensor.
+<span></span>        dma_slot_[_active_dma_slot].state = IMU_DMA_SLOT_FREE;
+<span></span>        status_.dma_timeout_count++;
+<span></span>        IMU_ACQ_RecoveryRequestedLocked(IMU_FAULT_DMA_TIMEOUT);
+<span></span>    }
+<span></span>    else {
+<span></span>        dma_slot_[_active_dma_slot].completion_order = completion_order_++;
+<span></span>        dma_slot_[_active_dma_slot].state            = IMU_DMA_SLOT_READY;
+<span></span>    }
+<span></span>
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>    return true;
+<span></span>}
+</pre><article><small><a href="#s7">Step 7</a>　Lines 582–618　<a href="#map">↑ Map</a></small><h3>At 1040 µs the transfer completes</h3><p>Reject another SPI handle or an absent active index. Save index 0 locally before clearing the shared index. Expired is false because 40 is less than 500. The transaction ends, order 0 goes into the slot, the next order becomes 1, and state becomes READY. The HAL callback in freertos.c uses true to wake the task. Continue at <a href="#L960">line 960</a>.</p><details><summary>Does true guarantee READY?</summary>No. The expired branch also returns true so the worker can handle recovery.</details><details class="graph"><summary>Function connections · On_SPI_DMA_Complete</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>On_SPI_DMA_Complete</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L575">5 · DmaExpiredLocked</a><br>Called by ← None in this file</p></details></article></section><section id="L619"><pre style="--start:618"><span></span>
+<span></span>bool
+<span></span>IMU_ACQ_On_SPI_DMA_Error(SPI_HandleTypeDef *hspi)
+<span></span>{
+<span></span>    if (!initialized_ || hspi != acq_config_.hspi) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    uint32_t _primask = IMU_ACQ_EnterCritical();
+<span></span>    {
+<span></span>        const uint8_t _active_dma_slot = filling_dma_slot_;
+<span></span>        if (_active_dma_slot == IMU_DMA_INVALID_SLOT_IDX) {
+<span></span>            IMU_ACQ_ExitCritical(_primask);
+<span></span>            return false;
+<span></span>        }
+<span></span>
+<span></span>        // End the SPI transaction by releasing CS
+<span></span>        (void)ICM42688_DMA_End(&amp;icm42688_handle_);
+<span></span>
+<span></span>        // Release software ownership. Acquisition must request recovery and must not leave the DMA slot
+<span></span>        // ACTIVE after an error callback
+<span></span>        dma_slot_[_active_dma_slot].state = IMU_DMA_SLOT_FREE;
+<span></span>        filling_dma_slot_                 = IMU_DMA_INVALID_SLOT_IDX;
+<span></span>        status_.dma_transfer_error_count++;
+<span></span>
+<span></span>        IMU_ACQ_RecoveryRequestedLocked((uint32_t)IMU_FAULT_DMA_TRANSFER);
+<span></span>    }
+<span></span>
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>    return true;
+<span></span>}
+</pre><article><small><a href="#s7">Step 7</a>　Lines 619–649　<a href="#map">↑ Map</a></small><h3>Compare the error callback with the completion callback</h3><p>Both identify the active transaction and end it. This one releases the slot, clears the index and requests recovery. There is no READY assignment. The cast to void explicitly discards the driver’s return value.</p><details><summary>Which counter distinguishes failure here from rejection at startup of a transfer?</summary>dma_transfer_error_count here. dma_start_error_count at <a href="#L540">line 540</a> counts immediate rejection.</details><details class="graph"><summary>Function connections · On_SPI_DMA_Error</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>On_SPI_DMA_Error</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L437">5 · RecoveryRequestedLocked</a><br>Called by ← None in this file</p></details></article></section><div class="end"><b>Try it from memory</b><p>Point to the exact assignment that lets the worker claim slot 0. Explain why the worker cannot claim it at 1020.</p><a href="#s6">← Previous step</a><a class="button" href="#s8">Next step → 8 · Decide whether work can continue</a></div><div class="intro" id="s8"><small>STEP 8 OF 12　</small><progress value="8" max="12"></progress><h2>Decide whether work can continue</h2><p>The worker must check the requests from <a href="#s5">steps 5</a>–7. Read the normal early return at 713 first. Then trace an expired transfer.</p><p><b>What this prepares</b>　RunRecoveryIfNeeded returns one of four outcomes. ProcessNextBatch will translate them into a wait, a drop or permission to continue.</p></div><section id="L650"><pre style="--start:649"><span></span>
+<span></span>/* =====================================================================
+<span></span> *  WORKER DMA TIMEOUT AND FIFO RECOVERY
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>/**
+<span></span> * @brief   Stop both streams of the full-duplex SPI DMA transaction and restore HAL ownership.
+<span></span> * @return  true only when the SPI and both DMA handles report READY after the blocking stop/abort
+<span></span> *          sequence.
+<span></span> * @note    STM32 HAL starts RX DMA before TX DMA, so a rejected start can leave RX active. An RX
+<span></span> *          transfer error can also leave the paired TX stream active. Recovery must stop both
+<span></span> *          streams before making blocking SPI register accesses.
+<span></span> * @warning A false result means ownership could not be proven safe; recovery must fail closed and
+<span></span> *          must not continue with blocking sensor accesses.
+<span></span> */
+<span></span>static bool
+<span></span>IMU_ACQ_StopSpiDma(void)
+<span></span>{
+<span></span>    SPI_HandleTypeDef *_p_hspi = acq_config_.hspi;
+<span></span>    if ((!_p_hspi) || (!_p_hspi-&gt;hdmarx) || (!_p_hspi-&gt;hdmatx)) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    (void)HAL_SPI_DMAStop(_p_hspi);
+<span></span>    if (HAL_SPI_Abort(_p_hspi) != HAL_OK) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    return (HAL_SPI_GetState(_p_hspi) == HAL_SPI_STATE_READY) &amp;&amp;
+<span></span>           (HAL_DMA_GetState(_p_hspi-&gt;hdmarx) == HAL_DMA_STATE_READY) &amp;&amp;
+<span></span>           (HAL_DMA_GetState(_p_hspi-&gt;hdmatx) == HAL_DMA_STATE_READY);
+<span></span>}
+</pre><article><small><a href="#s8">Step 8</a>　Lines 650–681　<a href="#map">↑ Map</a></small><h3>Check that hardware really stopped</h3><p>Read the three final comparisons as a checklist. SPI, receive DMA and transmit DMA must all be ready. The stop result is discarded but a failed abort returns false immediately.</p><details><summary>Where does false go?</summary>The caller at <a href="#L720">line 720</a> jumps to recovery_failed. Skip to <a href="#L790">line 790</a> to see the lasting result.</details><details class="graph"><summary>Function connections · StopSpiDma</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>StopSpiDma</b><br>Calls → None in this file<br>Called by ← <a href="#L682">8 · RunRecoveryIfNeeded</a></p></details></article></section><section id="L682"><pre style="--start:681"><span></span>
+<span></span>/**
+<span></span> * @brief   Check watermark and DMA deadlines and service FIFO recovery from worker context.
+<span></span> *          The routine blocks new EXTI transfers, disables watermark routing, flushes sensor FIFO
+<span></span> *          data, clears a pending MCU EXTI edge, discards all pre-recovery slots, resets timestamp
+<span></span> *          continuity, and then restores watermark routing. A hardware-access failure stops
+<span></span> *          acquisition rather than continuing from unknown state.
+<span></span> * @return  Recovery state indicating no request, a wait for active DMA, successful
+<span></span> *          resynchronization, or failure.
+<span></span> * @warning Call only from worker/task context because recovery performs blocking SPI register
+<span></span> *          transactions.
+<span></span> */
+<span></span>static IMU_ACQ_RecoveryResult_t
+<span></span>IMU_ACQ_RunRecoveryIfNeeded(void)
+<span></span>{
+<span></span>    uint32_t _primask = IMU_ACQ_EnterCritical();
+<span></span>
+<span></span>    const uint8_t active    = filling_dma_slot_;
+<span></span>    const bool    timed_out = active != IMU_DMA_INVALID_SLOT_IDX &amp;&amp; IMU_ACQ_DmaExpiredLocked(active);
+<span></span>    if (timed_out) {
+<span></span>        // The worker owns the abort. Ignore late callbacks, but retain the slot until DMA stops.
+<span></span>        IMU_ACQ_RecoveryRequestedLocked(IMU_FAULT_DMA_TIMEOUT);
+<span></span>        status_.dma_timeout_count++;
+<span></span>        filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
+<span></span>    }
+<span></span>    else if (active == IMU_DMA_INVALID_SLOT_IDX &amp;&amp; !recovery_requested_) {
+<span></span>        (void)IMU_ACQ_CheckSilenceLocked(IMU_ACQ_NowUs());
+<span></span>    }
+<span></span>
+<span></span>    if (!recovery_requested_) {
+<span></span>        IMU_ACQ_ExitCritical(_primask);
+<span></span>        return IMU_ACQ_RECOVERY_NOT_NEEDED;
+<span></span>    }
+<span></span>    if (filling_dma_slot_ != IMU_DMA_INVALID_SLOT_IDX) {
+<span></span>        IMU_ACQ_ExitCritical(_primask);
+<span></span>        return IMU_ACQ_RECOVERY_NEEDED_BUT_WAIT_DMA;
+<span></span>    }
+<span></span>
+</pre><article><small><a href="#s8">Step 8</a>　Lines 682–719　<a href="#map">↑ Map</a></small><h3>Step into line 967 with the clock at 1050</h3><p>active is 255. The first part of the AND is false, so DmaExpiredLocked never indexes slot 255. The silence check sees 1050 − 1000 = 50. No request exists. Line 713 returns NOT_NEEDED. Go back to <a href="#L960">line 960</a> and resume at 969. Trace the remaining recovery branches below before moving on.</p><details><summary>Suppose a request exists but a transfer is still active and within its deadline. What returns?</summary>NEEDED_BUT_WAIT_DMA. If it has expired instead, line 705 detaches the index so late callbacks cannot claim the transfer. The slot stays occupied until hardware stops.</details><details class="graph"><summary>Function connections · RunRecoveryIfNeeded</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>RunRecoveryIfNeeded</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L168">2 · NowUs</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L472">5 · CheckSilenceLocked</a>　<a href="#L575">5 · DmaExpiredLocked</a>　<a href="#L650">8 · StopSpiDma</a><br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><section id="L720"><pre style="--start:719"><span></span>    // Prevent EXTI from starting a new DMA read while the worker performs blocking register
+<span></span>    // accesses
+<span></span>    recovery_in_process_ = true;
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>
+<span></span>    // Prevent INT1 from entering the CPU handler; a new edge may remain pending until recovery
+<span></span>    // explicitly clears it
+<span></span>    IMU_ACQ_EXTI_MaskInt1();
+<span></span>
+<span></span>    // HAL may still own one DMA stream after a paired-stream error or partial DMA start. Restore
+<span></span>    // SPI/DMA ownership before issuing any blocking sensor register transaction.
+<span></span>    if (!IMU_ACQ_StopSpiDma() || (timed_out &amp;&amp; !ICM42688_DMA_End(&amp;icm42688_handle_))) {
+<span></span>        goto recovery_failed;
+<span></span>    }
+<span></span>
+<span></span>    // Disable new sensor FIFO-threshold events before changing FIFO and software timeline state
+<span></span>    if (!ICM42688_Set_Int1_FIFO_Threshold_Enable(&amp;icm42688_handle_, false)) {
+<span></span>        goto recovery_failed;
+<span></span>    }
+<span></span>
+<span></span>    // DMA is idle; discard every pre-recovery slot so old samples cannot be published after
+<span></span>    // resynchronization
+<span></span>    uint32_t _discarded_slot_count = 0;
+<span></span>
+<span></span>    _primask = IMU_ACQ_EnterCritical();
+<span></span>    {
+<span></span>        for (uint8_t i = 0; i &lt; IMU_ACQ_DMA_SLOT_COUNT; i++) {
+<span></span>            if (dma_slot_[i].state != IMU_DMA_SLOT_FREE) {
+<span></span>                dma_slot_[i].state = IMU_DMA_SLOT_FREE;
+<span></span>                _discarded_slot_count++;
+<span></span>            }
+<span></span>        }
+<span></span>
+<span></span>        // The next clean sample establishes a new timing baseline and must not be compared with
+<span></span>        // pre-flush data
+<span></span>        previous_timestamp_valid_ = false;
+<span></span>        previous_timestamp_us_    = 0U;
+<span></span>        latest_sample_valid_      = false;
+<span></span>
+<span></span>        status_.recovery_discarded_slot_count += _discarded_slot_count;
+<span></span>    }
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+</pre><article><small><a href="#s8">Step 8</a>　Lines 720–761　<a href="#map">↑ Map</a></small><h3>Second pass — the worker owns recovery</h3><p>The flag is set before leaving the critical section. The worker masks the line and performs the slower stop operations. The right side of the AND at 731 calls DMA_End only for a timeout. After stopping, the loop counts occupied slots and clears them. The previous measurement and cached sample lose validity.</p><details><summary>Why forget the previous timestamp?</summary>The next measurement follows a gap. The worker will choose the nominal first interval instead of measuring across the interruption.</details><details class="graph"><summary>Function connections · RunRecoveryIfNeeded</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>RunRecoveryIfNeeded</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L168">2 · NowUs</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L472">5 · CheckSilenceLocked</a>　<a href="#L575">5 · DmaExpiredLocked</a>　<a href="#L650">8 · StopSpiDma</a><br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><section id="L762"><pre style="--start:761"><span></span>
+<span></span>    // Discard all unread sensor FIFO bytes so the next watermark begins a clean batch timeline
+<span></span>    if (!ICM42688_FIFO_Flush(&amp;icm42688_handle_, true)) {
+<span></span>        goto recovery_failed;
+<span></span>    }
+<span></span>
+<span></span>    // Remove any MCU EXTI event latched before or during recovery so stale work cannot restart DMA
+<span></span>    __HAL_GPIO_EXTI_CLEAR_IT(acq_config_.int1_gpio_pin);
+<span></span>
+<span></span>    // Re-enable sensor watermark routing only after stale slots, EXTI state, and timestamp
+<span></span>    // continuity are cleared
+<span></span>    if (!ICM42688_Set_Int1_FIFO_Threshold_Enable(&amp;icm42688_handle_, true)) {
+<span></span>        goto recovery_failed;
+<span></span>    }
+<span></span>
+<span></span>    _primask = IMU_ACQ_EnterCritical();
+<span></span>    {
+<span></span>        recovery_in_process_    = false;
+<span></span>        recovery_requested_     = false;
+<span></span>        watermark_reference_us_ = IMU_ACQ_NowUs();
+<span></span>        status_.fifo_recovery_count++;
+<span></span>    }
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>
+<span></span>    // Software state and sensor routing are consistent before EXTI is enabled
+<span></span>    IMU_ACQ_EXTI_EnableInt1();
+<span></span>
+<span></span>    return IMU_ACQ_RECOVERY_DONE;
+</pre><article><small><a href="#s8">Step 8</a>　Lines 762–789　<a href="#map">↑ Map</a></small><h3>Resume in a deliberate order</h3><p>Flush the sensor queue, clear pending MCU interrupt state, then enable the sensor threshold. Under protection clear both recovery flags, restart the silence clock and count success. Finally enable the MCU line.</p><details><summary>Which fault evidence survives successful recovery?</summary>pending_faults_ survives. At <a href="#L942">line 942</a> the next accepted sample takes those bits and may be unhealthy.</details><details class="graph"><summary>Function connections · RunRecoveryIfNeeded</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>RunRecoveryIfNeeded</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L168">2 · NowUs</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L472">5 · CheckSilenceLocked</a>　<a href="#L575">5 · DmaExpiredLocked</a>　<a href="#L650">8 · StopSpiDma</a><br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><section id="L790"><pre style="--start:789"><span></span>
+<span></span>recovery_failed:
+<span></span>    _primask = IMU_ACQ_EnterCritical();
+<span></span>    {
+<span></span>        status_.fifo_recovery_error_count++;
+<span></span>        pending_faults_ |= IMU_FAULT_FIFO_RECOVERY_FAILED;
+<span></span>        status_.failure           = IMU_ACQ_FAILURE_RECOVERY;
+<span></span>        status_.fatal_fault_flags = pending_faults_;
+<span></span>
+<span></span>        // Stop acquisition instead of accepting callbacks with unknown FIFO, interrupt, or SPI
+<span></span>        // state
+<span></span>        initialized_              = false;
+<span></span>        latest_sample_valid_      = false;
+<span></span>        previous_timestamp_valid_ = false;
+<span></span>        recovery_requested_       = false;
+<span></span>        recovery_in_process_      = false;
+<span></span>        filling_dma_slot_         = IMU_DMA_INVALID_SLOT_IDX;
+<span></span>        fatal_stopped_            = true;
+<span></span>
+<span></span>        for (uint8_t i = 0U; i &lt; IMU_ACQ_DMA_SLOT_COUNT; i++) {
+<span></span>            dma_slot_[i].state = IMU_DMA_SLOT_FREE;
+<span></span>        }
+<span></span>    }
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>
+<span></span>    // Remove stale pending state, but leave INT1 EXTI masked
+<span></span>    __HAL_GPIO_EXTI_CLEAR_IT(acq_config_.int1_gpio_pin);
+<span></span>
+<span></span>    return IMU_ACQ_RECOVERY_FAILED;
+<span></span>}
+</pre><article><small><a href="#s8">Step 8</a>　Lines 790–819　<a href="#map">↑ Map</a></small><h3>Several jumps share this destination</h3><p>A failed stop, disable, flush or re-enable lands here. Follow the assignments in order. Combine the recovery fault with earlier causes, save the bits in status, invalidate data, detach the transfer and mark the module stopped.</p><details><summary>Can Init simply be called again now?</summary>The fatal_stopped_ guard at <a href="#L239">line 239</a> rejects it. In freertos.c the worker checks fatal stop after DROPPED.</details><details class="graph"><summary>Function connections · RunRecoveryIfNeeded</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>RunRecoveryIfNeeded</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L140">2 · EXTI_MaskInt1</a>　<a href="#L140">2 · EXTI_EnableInt1</a>　<a href="#L168">2 · NowUs</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L472">5 · CheckSilenceLocked</a>　<a href="#L575">5 · DmaExpiredLocked</a>　<a href="#L650">8 · StopSpiDma</a><br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><div class="end"><b>Try it from memory</b><p>Match each recovery outcome with the worker action. Explain when it is safe to reuse a timed-out slot.</p><a href="#s7">← Previous step</a><a class="button" href="#s9">Next step → 9 · Decode into a private sample</a></div><div class="intro" id="s9"><small>STEP 9 OF 12　</small><progress value="9" max="12"></progress><h2>Decode into a private sample</h2><p>Assume the selector from <a href="#s4">step 4</a> has claimed slot 0. Use its bytes from <a href="#s7">step 7</a> and the bias saved in <a href="#s3">step 3</a>.</p><p><b>What this prepares</b>　The output pointer belongs to the worker. The candidate now holds averages. The worker still needs to add times before Publish can use it.</p></div><section id="L820"><pre style="--start:819"><span></span>
+<span></span>/* =====================================================================
+<span></span> *  BATCH PROCESSING AND SAMPLE PUBLICATION
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>/**
+<span></span> * @brief   Decode, calibrate, and average one completed FIFO DMA batch.
+<span></span> *          The payload must contain exactly IMU_FIFO_BATCH_SAMPLES normal packets with valid
+<span></span> *          accelerometer, gyroscope, and temperature fields and must consume exactly
+<span></span> *          IMU_FIFO_WTM_BYTES.
+<span></span> * @param   pDmaSlot        Pointer to the completed DMA slot; rx byte zero is the SPI command-phase
+<span></span> *                          dummy byte.
+<span></span> * @param   pImuOutSample   Pointer to the averaged sensor output; timing and health metadata are
+<span></span> *                          filled later.
+<span></span> * @return  true when the complete batch has the expected structure and converts successfully,
+<span></span> *          otherwise false.
+<span></span> */
+<span></span>static bool
+<span></span>IMU_ACQ_DecodeAndAverage(const IMU_DMA_Slot_t *pDmaSlot, IMU_Sample_t *pImuOutSample)
+<span></span>{
+<span></span>    if (!pDmaSlot || !pImuOutSample) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    uint16_t       _parse_pos   = 0U;
+<span></span>    uint16_t       _frame_count = 0U;
+<span></span>    const uint8_t *_p_fifo_byte = &amp;pDmaSlot-&gt;rx[IMU_SPI_DMA_CMD_BYTES]; // Skip the command-phase dummy byte
+<span></span>                                                                        // before FIFO payload parsing
+<span></span>
+<span></span>    float _accel_sum[3] = {0.0f, 0.0f, 0.0f};
+<span></span>    float _gyro_sum[3]  = {0.0f, 0.0f, 0.0f};
+<span></span>    float _temp_sum     = 0.0f;
+<span></span>
+</pre><article><small><a href="#s9">Step 9</a>　Lines 820–852　<a href="#map">↑ Map</a></small><h3>Step into line 996</h3><p>pDmaSlot points to slot 0. pImuOutSample points to the worker’s private candidate. In line 846, first locate rx, then select element 1, then take its address. Position 0 relative to this pointer is physical rx[1]. Separate variables track bytes and complete frames.</p><details><summary>Where does the second 16-byte packet begin?</summary>At payload position 16, which is rx[17]. The final payload byte is rx[32].</details><details class="graph"><summary>Function connections · DecodeAndAverage</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>DecodeAndAverage</b><br>Calls → None in this file<br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><section id="L853"><pre style="--start:852"><span></span>    while (_parse_pos &lt; IMU_FIFO_WTM_BYTES) {
+<span></span>        if (_frame_count &gt;= IMU_FIFO_BATCH_SAMPLES) {
+<span></span>            return false;
+<span></span>        }
+<span></span>        // Clear per-packet decode objects before parsing the next FIFO frame
+<span></span>        ICM42688_FIFO_Frame_t             _frame  = {0};
+<span></span>        ICM42688_Temp_Accel_Gyro_Scaled_t _scaled = {0};
+<span></span>
+<span></span>        if (!ICM42688_FIFO_Parse_One_Byte_Frame(&amp;icm42688_handle_, &amp;_frame, _p_fifo_byte, IMU_FIFO_WTM_BYTES,
+<span></span>                                                &amp;_parse_pos)) {
+<span></span>            return false;
+<span></span>        }
+<span></span>
+<span></span>        if ((_frame.packet_size != IMU_FIFO_PACKET_BYTES) || (!_frame.accel_valid) || (!_frame.gyro_valid) ||
+<span></span>            (!_frame.temp_valid)) {
+<span></span>            return false;
+<span></span>        }
+<span></span>
+<span></span>        if (!(ICM42688_Calibrate_FIFO_Frame(&amp;icm42688_handle_, &amp;_frame, &amp;icm42688_offset_raw_, &amp;_scaled))) {
+<span></span>            return false;
+<span></span>        }
+<span></span>
+<span></span>        for (uint8_t axis = 0; axis &lt; 3U; axis++) {
+<span></span>            _gyro_sum[axis] += _scaled.gyro_dps[axis];
+<span></span>            _accel_sum[axis] += _scaled.accel_g[axis];
+<span></span>        }
+<span></span>
+<span></span>        _temp_sum += _scaled.temp_c;
+<span></span>        _frame_count++;
+<span></span>    }
+<span></span>
+</pre><article><small><a href="#s9">Step 9</a>　Lines 853–883　<a href="#map">↑ Map</a></small><h3>Run the loop twice on paper</h3><p>At 861 the parser receives the address of _parse_pos so it can advance the caller’s position. For two valid packets, the positions after each call are 16 and 32. Imagine calibrated X rotation values 2 and 6. The X sum becomes 2 then 8. The other axes and temperature keep separate totals.</p><details><summary>What if the second frame lacks temperature?</summary>The validity check returns false before the second calibration. Follow <a href="#L991">line 991</a> into the error branch. No partial result reaches the task.</details><details class="graph"><summary>Function connections · DecodeAndAverage</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>DecodeAndAverage</b><br>Calls → None in this file<br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><section id="L884"><pre style="--start:883"><span></span>    if ((_frame_count != IMU_FIFO_BATCH_SAMPLES) || (_parse_pos != IMU_FIFO_WTM_BYTES)) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    memset(pImuOutSample, 0, sizeof(*pImuOutSample));
+<span></span>
+<span></span>    for (uint8_t axis = 0; axis &lt; 3U; axis++) {
+<span></span>        pImuOutSample-&gt;accel_g[axis]  = _accel_sum[axis] / (float)IMU_FIFO_BATCH_SAMPLES;
+<span></span>        pImuOutSample-&gt;gyro_dps[axis] = _gyro_sum[axis] / (float)IMU_FIFO_BATCH_SAMPLES;
+<span></span>    }
+<span></span>
+<span></span>    pImuOutSample-&gt;temp_c = _temp_sum / (float)IMU_FIFO_BATCH_SAMPLES;
+<span></span>
+<span></span>    return true;
+<span></span>}
+</pre><article><small><a href="#s9">Step 9</a>　Lines 884–898　<a href="#map">↑ Map</a></small><h3>Write through the pointer</h3><p>The last check requires both two frames and 32 consumed bytes. sizeof(*pImuOutSample) measures a whole sample. The loop writes the mean into the object at that address. X rotation becomes 8 divided by 2, or 4 degrees per second. Return true to <a href="#L991">line 991</a> and continue at <a href="#L1009">line 1009</a>.</p><details><summary>Was the FreeRTOS task’s variable just overwritten?</summary>No. The address passed at 996 belongs to the local variable declared at 994. The task’s output is a different object.</details><details class="graph"><summary>Function connections · DecodeAndAverage</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>DecodeAndAverage</b><br>Calls → None in this file<br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><div class="end"><b>Try it from memory</b><p>Trace rx[1] and rx[17]. Calculate the X mean for 2 and 6 and identify whose memory receives 4.</p><a href="#s8">← Previous step</a><a class="button" href="#s10">Next step → 10 · Commit one finished sample</a></div><div class="intro" id="s10"><small>STEP 10 OF 12　</small><progress value="10" max="12"></progress><h2>Commit one finished sample</h2><p>Assume the worker has supplied the timing fields. Use the clock, protection and fault helpers from <a href="#s2">steps 2</a> and 5. Write UpdateDtStatus before Publish.</p><p><b>What this prepares</b>　Publish frees the slot for On_EXTI and saves a copy for readers. Its return value tells the worker whether to copy the candidate to the task.</p></div><section id="L899"><pre style="--start:898"><span></span>
+<span></span>/**
+<span></span> * @brief   Update the latest, minimum, and maximum observed output interval.
+<span></span> *          A zero minimum marks the uninitialized state; all values use microseconds from
+<span></span> *          measurement timestamps.
+<span></span> * @param   dt_us  Current interval between consecutive published measurement timestamps.
+<span></span> */
+<span></span>static void
+<span></span>IMU_ACQ_UpdateDtStatus(uint32_t dt_us)
+<span></span>{
+<span></span>    status_.last_dt_us = dt_us;
+<span></span>
+<span></span>    if ((status_.min_dt_us == 0U) || (status_.min_dt_us &gt; dt_us)) {
+<span></span>        status_.min_dt_us = dt_us;
+<span></span>    }
+<span></span>
+<span></span>    if (status_.max_dt_us &lt; dt_us) {
+<span></span>        status_.max_dt_us = dt_us;
+<span></span>    }
+<span></span>}
+</pre><article><small><a href="#s10">Step 10</a>　Lines 899–918　<a href="#map">↑ Map</a></small><h3>A helper called from line 952</h3><p>The minimum starts at zero, so the first 250 replaces it. The maximum also becomes 250. Imagine the next interval is 300. Last becomes 300, minimum stays 250 and maximum becomes 300.</p><details><summary>Does this function reject an unusual interval?</summary>No. It records observations. The worker sets BAD_DT at <a href="#L1009">line 1009</a>.</details><details class="graph"><summary>Function connections · UpdateDtStatus</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>UpdateDtStatus</b><br>Calls → None in this file<br>Called by ← <a href="#L919">10 · Publish</a></p></details></article></section><section id="L919"><pre style="--start:918"><span></span>
+<span></span>/**
+<span></span> * @brief   Release the decoded slot and commit its sample only if recovery is still clear.
+<span></span> *          Callbacks cannot interrupt the decision to consume faults and advance the sequence.
+<span></span> */
+<span></span>static bool
+<span></span>IMU_ACQ_Publish(IMU_DMA_Slot_t *pDmaSlot, IMU_Sample_t *sample)
+<span></span>{
+<span></span>    uint32_t primask = IMU_ACQ_EnterCritical();
+<span></span>    pDmaSlot-&gt;state  = IMU_DMA_SLOT_FREE;
+<span></span>    if (recovery_requested_) {
+<span></span>        IMU_ACQ_ExitCritical(primask);
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    sample-&gt;published_timestamp_us = IMU_ACQ_NowUs();
+<span></span>    if (sample-&gt;published_timestamp_us - sample-&gt;irq_timestamp_us &gt;= IMU_SAMPLE_MAX_AGE_US) {
+<span></span>        status_.stale_batch_count++;
+<span></span>        IMU_ACQ_RecoveryRequestedLocked(IMU_FAULT_STALE_BATCH);
+<span></span>        IMU_ACQ_ExitCritical(primask);
+<span></span>        return false;
+<span></span>    }
+<span></span>
+</pre><article><small><a href="#s10">Step 10</a>　Lines 919–941　<a href="#map">↑ Map</a></small><h3>Step into line 1018</h3><p>The pointer names have changed again. pDmaSlot still points to slot 0 and sample still points to the worker’s candidate. Line 928 releases the slot inside the critical section. All needed data has already been copied. At 1070 the age is 70 µs, safely below 1000. Continue at <a href="#L942">line 942</a>.</p><details><summary>Imagine a transfer error on slot 1 during decoding of slot 0. What prevents publication?</summary>The error callback sets recovery_requested_. Line 929 sees it even though the earlier check at 967 passed. Publish returns false and the worker skips line 1021.</details><details class="graph"><summary>Function connections · Publish</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>Publish</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L168">2 · NowUs</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L899">10 · UpdateDtStatus</a><br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><section id="L942"><pre style="--start:941"><span></span>    sample-&gt;sequence = ++published_sequence_;
+<span></span>    sample-&gt;fault_flags |= pending_faults_;
+<span></span>    pending_faults_ = IMU_FAULT_NONE;
+<span></span>    sample-&gt;healthy = sample-&gt;fault_flags == IMU_FAULT_NONE;
+<span></span>
+<span></span>    previous_timestamp_us_    = sample-&gt;mid_avg_timestamp_us;
+<span></span>    previous_timestamp_valid_ = true;
+<span></span>    if (sample-&gt;fault_flags &amp; IMU_FAULT_BAD_DT) {
+<span></span>        status_.bad_dt_count++;
+<span></span>    }
+<span></span>    IMU_ACQ_UpdateDtStatus(sample-&gt;dt_us);
+<span></span>    status_.published_sample_count++;
+<span></span>    latest_sample_       = *sample;
+<span></span>    latest_sample_valid_ = true;
+<span></span>    IMU_ACQ_ExitCritical(primask);
+<span></span>    return true;
+<span></span>}
+</pre><article><small><a href="#s10">Step 10</a>　Lines 942–958　<a href="#map">↑ Map</a></small><h3>Commit the candidate</h3><p>Prefix increment makes sequence 1 before storing it. OR adds remembered faults to any timing fault. Only then clear pending faults. Save midpoint 937 for next time. Line 954 copies the entire candidate into the module’s cache. Return true to <a href="#L1018">line 1018</a>.</p><details><summary>What if pending faults contained a DMA error?</summary>The sample still receives sequence 1, but healthy becomes false. The next clean publication will no longer inherit that bit.</details><details class="graph"><summary>Function connections · Publish</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>Publish</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L168">2 · NowUs</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L899">10 · UpdateDtStatus</a><br>Called by ← <a href="#L960">11 · ProcessNextBatch</a></p></details></article></section><div class="end"><b>Try it from memory</b><p>Trace an interrupt requesting recovery during decoding. Identify which assignment to the sequence number is skipped.</p><a href="#s9">← Previous step</a><a class="button" href="#s11">Next step → 11 · Connect the worker</a></div><div class="intro" id="s11"><small>STEP 11 OF 12　</small><progress value="11" max="12"></progress><h2>Connect the worker</h2><p>Now assemble the functions you already know. At 1050 µs use <a href="#s8">step 8</a> to check recovery, <a href="#s4">step 4</a> to claim, <a href="#s9">step 9</a> to decode and <a href="#s10">step 10</a> to publish.</p><p><b>What this prepares</b>　The task receives a result code and, only on success, a complete sample. The task can call again to drain the next slot.</p></div><section id="L960"><pre style="--start:958"><span></span>
+<span></span>IMU_ACQ_ProcessResult_t
+<span></span>IMU_ACQ_ProcessNextBatch(IMU_Sample_t *pOutSample)
+<span></span>{
+<span></span>    if (!initialized_ || !pOutSample) {
+<span></span>        return IMU_ACQ_PROCESS_NONE;
+<span></span>    }
+<span></span>
+<span></span>    const IMU_ACQ_RecoveryResult_t _recovery_result = IMU_ACQ_RunRecoveryIfNeeded();
+<span></span>
+<span></span>    switch (_recovery_result) {
+<span></span>        case IMU_ACQ_RECOVERY_NEEDED_BUT_WAIT_DMA:
+<span></span>            return IMU_ACQ_PROCESS_NONE;
+<span></span>
+<span></span>        case IMU_ACQ_RECOVERY_FAILED:
+<span></span>            return IMU_ACQ_PROCESS_DROPPED;
+<span></span>
+<span></span>        case IMU_ACQ_RECOVERY_DONE:
+<span></span>            return IMU_ACQ_PROCESS_DROPPED;
+<span></span>
+<span></span>        case IMU_ACQ_RECOVERY_NOT_NEEDED:
+<span></span>        default:
+<span></span>            break; // Continue below with normal ready-slot processing
+<span></span>    }
+<span></span>
+</pre><article><small><a href="#s11">Step 11</a>　Lines 959–983　<a href="#map">↑ Map</a></small><h3>Who owns pOutSample?</h3><p>The pointer is the address passed by the task at freertos.c line 125. The guard rejects a stopped module or null destination. At line 967 step into <a href="#L682">line 682</a>. On return, match NOT_NEEDED with case 979. The break leaves the switch and execution continues at <a href="#L984">line 984</a>.</p><details><summary>Why does the function return DROPPED even for successful recovery?</summary>The worker consumed a recovery request. It has no candidate to copy on this call. Only the PUBLISHED path changes the destination.</details><details class="graph"><summary>Function connections · ProcessNextBatch</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>ProcessNextBatch</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L403">4 · TakeOldestReadySlot</a>　<a href="#L437">5 · ReleaseSlot</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a>　<a href="#L820">9 · DecodeAndAverage</a>　<a href="#L919">10 · Publish</a><br>Called by ← None in this file</p></details></article></section><section id="L984"><pre style="--start:983"><span></span>    // Claim the oldest ready DMA batch to preserve acquisition order if both slots completed
+<span></span>    // before processing
+<span></span>    const uint8_t _oldest_ready_slot = IMU_ACQ_TakeOldestReadySlot();
+<span></span>    if (_oldest_ready_slot == IMU_DMA_INVALID_SLOT_IDX) {
+<span></span>        return IMU_ACQ_PROCESS_NONE;
+<span></span>    }
+<span></span>
+</pre><article><small><a href="#s11">Step 11</a>　Lines 984–990　<a href="#map">↑ Map</a></small><h3>A function call inside a declaration</h3><p>At 986 pause and enter <a href="#L403">line 403</a>. Substitute its return value 0 for the entire call. The condition then asks whether 0 equals 255. It does not. Continue at <a href="#L991">line 991</a>.</p><details><summary>What happens if the task woke before the completion callback?</summary>With no other READY slot and no recovery, the helper returns 255. The worker returns NONE before accessing either array.</details><details class="graph"><summary>Function connections · ProcessNextBatch</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>ProcessNextBatch</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L403">4 · TakeOldestReadySlot</a>　<a href="#L437">5 · ReleaseSlot</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a>　<a href="#L820">9 · DecodeAndAverage</a>　<a href="#L919">10 · Publish</a><br>Called by ← None in this file</p></details></article></section><section id="L991"><pre style="--start:990"><span></span>    // The PROCESSING state now gives the worker exclusive access to this slot&#x27;s buffers and
+<span></span>    // metadata
+<span></span>    IMU_DMA_Slot_t *_p_dma_slot = &amp;dma_slot_[_oldest_ready_slot];
+<span></span>    IMU_Sample_t    _imu_sample = {0};
+<span></span>
+<span></span>    if (!IMU_ACQ_DecodeAndAverage(_p_dma_slot, &amp;_imu_sample)) {
+<span></span>        uint32_t _primask = IMU_ACQ_EnterCritical();
+<span></span>
+<span></span>        {
+<span></span>            status_.parse_error_count++;
+<span></span>            IMU_ACQ_RecoveryRequestedLocked((uint32_t)IMU_FAULT_FIFO_PARSE);
+<span></span>        }
+<span></span>
+<span></span>        IMU_ACQ_ExitCritical(_primask);
+<span></span>        IMU_ACQ_ReleaseSlot(_oldest_ready_slot);
+<span></span>        return IMU_ACQ_PROCESS_DROPPED;
+<span></span>    }
+<span></span>
+</pre><article><small><a href="#s11">Step 11</a>　Lines 991–1008　<a href="#map">↑ Map</a></small><h3>Two variables have the same spelling</h3><p>The task has an _imu_sample. This function declares another at line 994. They live in different function calls. Draw two boxes labeled task and candidate. Draw pOutSample pointing to task. At 996 the first argument already holds a slot address. The second needs the address-of operator to point at candidate. Step into <a href="#L820">line 820</a>.</p><details><summary>Why does a successful decode skip lines 997–1006?</summary>The exclamation mark reverses true to false. Failure instead records the fault under protection, releases the slot and returns DROPPED.</details><details class="graph"><summary>Function connections · ProcessNextBatch</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>ProcessNextBatch</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L403">4 · TakeOldestReadySlot</a>　<a href="#L437">5 · ReleaseSlot</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a>　<a href="#L820">9 · DecodeAndAverage</a>　<a href="#L919">10 · Publish</a><br>Called by ← None in this file</p></details></article></section><section id="L1009"><pre style="--start:1008"><span></span>    _imu_sample.irq_timestamp_us     = _p_dma_slot-&gt;irq_timestamp_us;
+<span></span>    _imu_sample.mid_avg_timestamp_us = _p_dma_slot-&gt;irq_timestamp_us - IMU_BATCH_MIDPOINT_OFFSET_US;
+<span></span>    _imu_sample.dt_us = previous_timestamp_valid_ ? _imu_sample.mid_avg_timestamp_us - previous_timestamp_us_
+<span></span>                                                  : IMU_OUTPUT_PERIOD_US;
+<span></span>    if (_imu_sample.dt_us &lt; IMU_DT_MIN_US || _imu_sample.dt_us &gt; IMU_DT_MAX_US) {
+<span></span>        _imu_sample.fault_flags = IMU_FAULT_BAD_DT;
+<span></span>    }
+<span></span>    _imu_sample.dt_s = (float)_imu_sample.dt_us * 0.000001f;
+<span></span>
+</pre><article><small><a href="#s11">Step 11</a>　Lines 1009–1017　<a href="#map">↑ Map</a></small><h3>Read the question mark as a choice</h3><p>Copy 1000 from the slot. Two 8 kHz readings are 125 µs apart. The configured rounded midpoint offset is 63, giving 937. previous_timestamp_valid_ is false, so line 1012 supplies 250. Both bounds checks are false. Multiplying by one millionth gives 0.000250 seconds.</p><details><summary>For a second interrupt at 1250, which expression is used?</summary>The true arm subtracts the saved midpoint. 1187 − 937 = 250. A fresh interval of 351 would set BAD_DT and still proceed to Publish.</details><details class="graph"><summary>Function connections · ProcessNextBatch</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>ProcessNextBatch</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L403">4 · TakeOldestReadySlot</a>　<a href="#L437">5 · ReleaseSlot</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a>　<a href="#L820">9 · DecodeAndAverage</a>　<a href="#L919">10 · Publish</a><br>Called by ← None in this file</p></details></article></section><section id="L1018"><pre style="--start:1017"><span></span>    if (!IMU_ACQ_Publish(_p_dma_slot, &amp;_imu_sample)) {
+<span></span>        return IMU_ACQ_PROCESS_DROPPED;
+<span></span>    }
+<span></span>    *pOutSample = _imu_sample;
+<span></span>    return IMU_ACQ_PROCESS_PUBLISHED;
+<span></span>}
+</pre><article><small><a href="#s11">Step 11</a>　Lines 1018–1023　<a href="#map">↑ Map</a></small><h3>The task finally gets its answer</h3><p>Step into <a href="#L919">line 919</a>. On success the exclamation mark skips the return at 1019. At 1021 the star on the left means write to the object at the caller’s address. Copy the entire candidate there. Now the task sees sequence 1, midpoint 937, interval 250 and X rotation 4. The function returns a result code separately.</p><details><summary>Find the two complete struct copies in this successful call.</summary>954 saves the module’s cached copy. 1021 writes the caller’s copy. The local candidate can now go out of scope without invalidating either one.</details><details class="graph"><summary>Function connections · ProcessNextBatch</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>ProcessNextBatch</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L403">4 · TakeOldestReadySlot</a>　<a href="#L437">5 · ReleaseSlot</a>　<a href="#L437">5 · RecoveryRequestedLocked</a>　<a href="#L682">8 · RunRecoveryIfNeeded</a>　<a href="#L820">9 · DecodeAndAverage</a>　<a href="#L919">10 · Publish</a><br>Called by ← None in this file</p></details></article></section><div class="end"><b>Try it from memory</b><p>Close the notes. Write the four main calls and the parse-error path, including ReleaseSlot. Circle the single line that writes the caller’s output.</p><a href="#s10">← Previous step</a><a class="button" href="#s12">Next step → 12 · Read the result and diagnose failures</a></div><div class="intro" id="s12"><small>STEP 12 OF 12　</small><progress value="12" max="12"></progress><h2>Read the result and diagnose failures</h2><p>Use the copy saved by <a href="#s10">step 10</a>. Write ReadLatestSample first. ReadNewSample can now reuse its freshness check.</p><p><b>What this prepares</b>　Each reader owns a sequence number. The task can also inspect fatal stop after a dropped result.</p></div><section id="L1024"><pre style="--start:1023"><span></span>
+<span></span>/* =====================================================================
+<span></span> *  SAMPLE READOUT
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>bool
+<span></span>IMU_ACQ_ReadLatestSample(IMU_Sample_t *pOutSample)
+<span></span>{
+<span></span>    if (!pOutSample) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    uint32_t _primask = IMU_ACQ_EnterCritical();
+<span></span>    if (latest_sample_valid_ &amp;&amp; IMU_ACQ_NowUs() - latest_sample_.irq_timestamp_us &gt;= IMU_SAMPLE_MAX_AGE_US) {
+<span></span>        latest_sample_valid_ = false;
+<span></span>    }
+<span></span>    const bool _valid = latest_sample_valid_;
+<span></span>
+<span></span>    if (_valid) {
+<span></span>        *pOutSample = latest_sample_;
+<span></span>    }
+<span></span>
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>    return _valid;
+<span></span>}
+</pre><article><small><a href="#s12">Step 12</a>　Lines 1024–1048　<a href="#map">↑ Map</a></small><h3>Read the cached copy</h3><p>Suppose publication happened at 1070. At 1999 the age from the IRQ is 999. At 2000 it reaches the limit and invalidates the cache. The copy occurs while interrupts are masked, so the validity decision and copied fields belong together.</p><details><summary>Does a successful read prove healthy is true?</summary>No. This checks availability and freshness. The caller can inspect the copied fault fields separately.</details><details class="graph"><summary>Function connections · ReadLatestSample</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>ReadLatestSample</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a>　<a href="#L168">2 · NowUs</a><br>Called by ← <a href="#L1049">12 · ReadNewSample</a></p></details></article></section><section id="L1049"><pre style="--start:1048"><span></span>
+<span></span>bool
+<span></span>IMU_ACQ_ReadNewSample(IMU_Sample_t *pOutSample, uint32_t *lastSequence)
+<span></span>{
+<span></span>    if (!pOutSample || !lastSequence) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    IMU_Sample_t _imu_sample = {0};
+<span></span>    if (!IMU_ACQ_ReadLatestSample(&amp;_imu_sample)) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    if (_imu_sample.sequence == *lastSequence) {
+<span></span>        return false;
+<span></span>    }
+<span></span>
+<span></span>    *pOutSample   = _imu_sample;
+<span></span>    *lastSequence = _imu_sample.sequence;
+<span></span>
+<span></span>    return true;
+<span></span>}
+</pre><article><small><a href="#s12">Step 12</a>　Lines 1049–1070　<a href="#map">↑ Map</a></small><h3>Each reader owns its own bookmark</h3><p>ReadLatestSample fills a temporary local copy. Compare its sequence with the value at lastSequence. On equality leave both caller objects untouched. Otherwise copy the sample and update the caller’s remembered sequence.</p><details><summary>Reader A and B start at 0. A calls twice, then B once, all while sequence 1 stays fresh. Predict the results.</summary>True, false, true. A changed only A’s bookmark.</details><details class="graph"><summary>Function connections · ReadNewSample</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>ReadNewSample</b><br>Calls → <a href="#L1024">12 · ReadLatestSample</a><br>Called by ← None in this file</p></details></article></section><section id="L1071"><pre style="--start:1070"><span></span>
+<span></span>/* =====================================================================
+<span></span> *  DIAGNOSTICS AND ACQUISITION STATE
+<span></span> * ===================================================================== */
+<span></span>
+<span></span>void
+<span></span>IMU_ACQ_GetStatus(IMU_ACQ_Status_t *pOutStatus)
+<span></span>{
+<span></span>    if (!pOutStatus) {
+<span></span>        return;
+<span></span>    }
+<span></span>
+<span></span>    uint32_t _primask = IMU_ACQ_EnterCritical();
+<span></span>    *pOutStatus       = status_;
+<span></span>    IMU_ACQ_ExitCritical(_primask);
+<span></span>}
+<span></span>
+<span></span>bool
+<span></span>IMU_ACQ_IsInitialized(void)
+<span></span>{
+<span></span>    return initialized_;
+<span></span>}
+<span></span>
+<span></span>bool
+<span></span>IMU_ACQ_IsFatalStopped(void)
+<span></span>{
+<span></span>    return fatal_stopped_;
+<span></span>}
+</pre><article><small><a href="#s12">Step 12</a>　Lines 1071–1098　<a href="#map">↑ Map</a></small><h3>Finish by tracing a failure yourself</h3><p>GetStatus copies many fields under protection. The last two functions each read a single flag. For a final exercise, begin at <a href="#L489">line 489</a> with a free slot. Assume the driver rejects the DMA start. Trace the next worker call, successful recovery and first fresh publication. Write down the slot state, worker result and health before opening the answer.</p><details><summary>What should your paper trace show?</summary>At <a href="#L540">line 540</a> the slot returns to FREE and the index becomes invalid. The start fault is remembered. Recovery completes at <a href="#L762">line 762</a> and the worker returns DROPPED. The next fresh publication uses the nominal interval, carries the start fault and is unhealthy. A subsequent clean interval can produce a healthy sample.</details><details class="graph"><summary>Function connections · GetStatus, IsInitialized, IsFatalStopped</summary><small>Direct calls inside imu_acq.c only. Numbers link to writing steps.</small><p><b>GetStatus</b><br>Calls → <a href="#L108">2 · EnterCritical</a>　<a href="#L108">2 · ExitCritical</a><br>Called by ← None in this file</p><p><b>IsInitialized</b><br>Calls → None in this file<br>Called by ← None in this file</p><p><b>IsFatalStopped</b><br>Calls → None in this file<br>Called by ← None in this file</p></details></article></section><div class="end"><b>Try it from memory</b><p>Explain the whole trip from the first interrupt to two independent readers. Repeat with a DMA error and name every changed field you can.</p><a href="#s11">← Previous step</a><a class="button" href="#flow">Review the full execution →</a></div></body></html>

@@ -545,20 +545,20 @@ IMU_ACQ_On_EXTI(uint16_t gpio_pin)
 
     IMU_ACQ_ExitCritical(_primask);
 
-    IMU_DMA_Slot_t *slot = &dma_slot_[_free_slot_index];
+    IMU_DMA_Slot_t *pDmaSlot = &dma_slot_[_free_slot_index];
 
     /**
      * @note    @c autoBankSelect is false to avoid a blocking SPI write in EXTI context.
      *          This module therefore owns the ICM42688 bus after initialization and keeps the
      *          device in user bank 0 during real-time acquisition.
      */
-    if (!ICM42688_ReadRegs_DMA_Start(&icm42688_handle_, ICM42688_UB0_FIFO_DATA, slot->tx,
-                                     (uint16_t)sizeof(slot->tx), slot->rx, (uint16_t)sizeof(slot->rx),
-                                     IMU_FIFO_WTM_BYTES, false)) {
+    if (!ICM42688_ReadRegs_DMA_Start(&icm42688_handle_, ICM42688_UB0_FIFO_DATA, pDmaSlot->tx,
+                                     (uint16_t)sizeof(pDmaSlot->tx), pDmaSlot->rx,
+                                     (uint16_t)sizeof(pDmaSlot->rx), IMU_FIFO_WTM_BYTES, false)) {
         _primask = IMU_ACQ_EnterCritical();
 
         {
-            slot->state       = IMU_DMA_SLOT_FREE;
+            pDmaSlot->state   = IMU_DMA_SLOT_FREE;
             filling_dma_slot_ = IMU_DMA_INVALID_SLOT_IDX;
             status_.dma_start_error_count++;
 
@@ -922,10 +922,10 @@ IMU_ACQ_UpdateDtStatus(uint32_t dt_us)
  *          Callbacks cannot interrupt the decision to consume faults and advance the sequence.
  */
 static bool
-IMU_ACQ_Publish(IMU_DMA_Slot_t *slot, IMU_Sample_t *sample)
+IMU_ACQ_Publish(IMU_DMA_Slot_t *pDmaSlot, IMU_Sample_t *sample)
 {
     uint32_t primask = IMU_ACQ_EnterCritical();
-    slot->state      = IMU_DMA_SLOT_FREE;
+    pDmaSlot->state  = IMU_DMA_SLOT_FREE;
     if (recovery_requested_) {
         IMU_ACQ_ExitCritical(primask);
         return false;
