@@ -2,11 +2,13 @@
 #define IMU_ACQ_H
 
 #include "imu/core/icm42688_types.h"
-#include "imu_sample.h"
-
+#include "imu_config.h"
 #include <stdbool.h>
 #include <stdint.h>
 
+/* =====================================================================
+ *  HARDWARE CONFIGURATION
+ * ===================================================================== */
 /**
  * @brief   Hardware resources owned by the real-time IMU acquisition module.
  *          The SPI peripheral and 1 MHz timer must remain valid for the module lifetime, and
@@ -26,6 +28,100 @@ typedef struct
     // Dedicated 32-bit timer counter configured as a 1MHz free-running counter
     TIM_HandleTypeDef *htim_us;
 } IMU_ACQ_Config_t;
+
+
+/* =====================================================================
+ *  INTERRUPT AND WORKER RESULTS
+ * ===================================================================== */
+/**
+ * @brief   Outcome returned by the EXTI path after inspecting acquisition and recovery state.
+ *          The result distinguishes an unrelated/disabled interrupt from a started DMA transfer and
+ *          an event that deferred work to the recovery path.
+ */
+typedef enum
+{
+    IMU_ACQ_EXTI_IGNORED = 0,
+    IMU_ACQ_EXTI_DMA_STARTED,
+    IMU_ACQ_EXTI_RECOVERY_REQUESTED,
+} IMU_ACQ_EXTI_Result_t;
+
+/**
+ * @brief   Result of one worker-side processing attempt.
+ *          A dropped result includes malformed batches and completed/failed recovery attempts; NONE
+ *          indicates that no publishable batch was available yet. Only PUBLISHED guarantees that
+ *          the caller's output structure was updated.
+ */
+typedef enum
+{
+    IMU_ACQ_PROCESS_NONE = 0,
+    IMU_ACQ_PROCESS_PUBLISHED,
+    IMU_ACQ_PROCESS_DROPPED,
+} IMU_ACQ_ProcessResult_t;
+
+
+/* =====================================================================
+ *  SAMPLE FAULTS AND MEASUREMENTS
+ * ===================================================================== */
+/**
+ * @brief   Fault bits combined in IMU_Sample_t::fault_flags.
+ *          Faults stay latched until the worker publishes the next sample. If recovery
+ *          fails, acquisition stops and IMU_ACQ_Status_t records the failure.
+ */
+typedef enum
+{
+    IMU_FAULT_NONE                  = 0U,        // No fault was latched for this publication interval
+    IMU_FAULT_EXTI_WHILE_DMA_ACTIVE = (1U << 0), // A new WTM interrupt arrived before the prior DMA completed
+    IMU_FAULT_NO_FREE_DMA_SLOT      = (1U << 1), // Both ping-pong slots were unavailable at a WTM
+    IMU_FAULT_DMA_START             = (1U << 2), // HAL rejected the FIFO DMA start
+    IMU_FAULT_DMA_TRANSFER          = (1u << 3), // An accepted DMA transfer later failed
+    IMU_FAULT_FIFO_PARSE            = (1u << 4), // DMA payload did not match the required FIFO batch format
+    IMU_FAULT_BAD_DT                = (1u << 5), // Measurement interval is outside of IMU_DT_MIN/MAX_US
+    IMU_FAULT_FIFO_RECOVERY_FAILED  = (1u << 6), // FIFO resynchronization failed and acquisition stopped
+    IMU_FAULT_DMA_TIMEOUT           = (1U << 7), // Active DMA exceeded IMU_DMA_TIMEOUT_US
+    IMU_FAULT_WATERMARK_TIMEOUT     = (1U << 8), // No FIFO watermark within IMU_WATERMARK_TIMEOUT_US
+    IMU_FAULT_STALE_BATCH           = (1U << 9), // Batch expired before publication
+} IMU_Fault_t;
+
+/**
+ * @brief   One published sample averaged from two consecutive FIFO frames.
+ *          Use sequence to detect new data and fault_flags to diagnose an unhealthy sample.
+ */
+typedef struct
+{
+    uint32_t irq_timestamp_us;       // MCU time when the FIFO WTM EXTI was captured
+    uint32_t published_timestamp_us; // MCU time after parsing, calibration, and averaging completed
+    uint32_t mid_avg_timestamp_us;   // Estimated midpoint time of the averaged physical measurement
+
+    uint32_t sequence;    // Increments for every published batch and may wrap during long operation
+    uint32_t fault_flags; // IMU_Fault_t bits accumulated since the previous published sample
+
+    // Interval between sample midpoints, nominally 250 us
+    uint32_t dt_us;
+    float    dt_s;
+
+    // Average of the calibrated FIFO frames represented by this output
+    float gyro_dps[3];
+    float accel_g[3];
+    float temp_c;
+
+    bool healthy; // True when the interval is valid and no faults are latched
+} IMU_Sample_t;
+
+
+/* =====================================================================
+ *  ACQUISITION DIAGNOSTICS
+ * ===================================================================== */
+/** Failure that prevented startup or stopped acquisition. Read through IMU_ACQ_GetStatus(). */
+typedef enum
+{
+    IMU_ACQ_FAILURE_NONE = 0,
+    IMU_ACQ_FAILURE_CONFIG,
+    IMU_ACQ_FAILURE_TIMER,
+    IMU_ACQ_FAILURE_SENSOR,
+    IMU_ACQ_FAILURE_CALIBRATION,
+    IMU_ACQ_FAILURE_FIFO_SETUP,
+    IMU_ACQ_FAILURE_RECOVERY,
+} IMU_ACQ_Failure_t;
 
 /**
  * @brief   Cumulative diagnostics for interrupt, DMA, recovery, parsing, publication, and timing
@@ -55,37 +151,18 @@ typedef struct
     uint32_t recovery_discarded_slot_count; // Pre-recovery DMA slots discarded to restore timeline
                                             // consistency
 
-    uint32_t bad_dt_count; // Published samples whose measured interval was outside configured
-                           // health limits
-    uint32_t last_dt_us;   // Most recently measured interval between published measurement timestamps
-    uint32_t min_dt_us;    // Smallest observed interval since initialization
-    uint32_t max_dt_us;    // Largest observed interval since initialization
+    uint32_t bad_dt_count;      // Published samples whose measured interval was outside configured
+                                // health limits
+    uint32_t last_dt_us;        // Most recently measured interval between published measurement timestamps
+    uint32_t min_dt_us;         // Smallest observed interval since initialization
+    uint32_t max_dt_us;         // Largest observed interval since initialization
+    uint32_t dma_timeout_count; // Late completions and worker timeouts
+    uint32_t watermark_timeout_count; // Silent intervals detected while waiting for INT1
+    uint32_t stale_batch_count;       // Expired batches rejected at publication
+
+    IMU_ACQ_Failure_t failure; // Startup failures clear on retry. Fatal recovery persists until reset.
+    uint32_t fatal_fault_flags; // IMU_Fault_t bits retained when publication stops
 } IMU_ACQ_Status_t;
-
-/**
- * @brief   Result of one worker-side processing attempt.
- *          A dropped result includes malformed batches and completed/failed recovery attempts; NONE
- *          indicates that no publishable batch was available yet. Only PUBLISHED guarantees that
- *          the caller's output structure was updated.
- */
-typedef enum
-{
-    IMU_ACQ_PROCESS_NONE = 0,
-    IMU_ACQ_PROCESS_PUBLISHED,
-    IMU_ACQ_PROCESS_DROPPED,
-} IMU_ACQ_ProcessResult_t;
-
-/**
- * @brief   Outcome returned by the EXTI path after inspecting acquisition and recovery state.
- *          The result distinguishes an unrelated/disabled interrupt from a started DMA transfer and
- *          an event that deferred work to the recovery path.
- */
-typedef enum
-{
-    IMU_ACQ_EXTI_IGNORED = 0,
-    IMU_ACQ_EXTI_DMA_STARTED,
-    IMU_ACQ_EXTI_RECOVERY_REQUESTED,
-} IMU_ACQ_EXTI_Result_t;
 
 
 /* =====================================================================
@@ -123,13 +200,13 @@ bool IMU_ACQ_Init(const IMU_ACQ_Config_t *pAcqConfig);
 IMU_ACQ_EXTI_Result_t IMU_ACQ_On_EXTI(uint16_t gpio_pin);
 
 /**
- * @brief   Complete the active IMU SPI DMA transfer and make its slot ready for processing.
+ * @brief   Complete the active DMA transfer. A late completion requests recovery instead of
+ *          making the slot ready for processing.
  *          The callback releases chip select, records completion order, and changes slot ownership
  *          under a critical section; it does not parse FIFO data in interrupt context.
  * @param   hspi  Pointer to the SPI handle reported by the DMA completion callback.
  * @return  true when the callback belongs to the active IMU transfer, otherwise false.
- * @note    This callback only transfers slot ownership; the worker must be notified separately to
- *          parse and publish the completed batch.
+ * @note    Notify the worker on true to process the batch or service recovery.
  */
 bool IMU_ACQ_On_SPI_DMA_Complete(SPI_HandleTypeDef *hspi);
 
@@ -152,8 +229,8 @@ bool IMU_ACQ_On_SPI_DMA_Error(SPI_HandleTypeDef *hspi);
  *          context.
  * @param   pOutSample  Pointer to the returned IMU sample.
  * @return  true when a published sample is available, otherwise false.
- * @note    A successful recovery invalidates the mailbox until a clean post-recovery sample is
- *          published.
+ * @note    Reads fail during recovery and once the watermark is IMU_SAMPLE_MAX_AGE_US old.
+ *          The first fresh sample after recovery carries the latched faults.
  */
 bool IMU_ACQ_ReadLatestSample(IMU_Sample_t *pOutSample);
 
@@ -180,6 +257,8 @@ bool IMU_ACQ_ReadNewSample(IMU_Sample_t *pOutSample, uint32_t *lastSequence);
  *          published.
  * @return  Processing result indicating no work, a published sample, or a dropped batch/recovery
  *          event.
+ * @note    Call periodically even without notifications to detect missing watermarks or DMA
+ *          callbacks. Recovery during decode discards the batch without consuming its faults.
  * @warning Call from one worker/task context only. This function performs FIFO parsing and may run
  *          blocking recovery register transactions; it is not intended for ISR use.
  */

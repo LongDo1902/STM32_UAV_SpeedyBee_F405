@@ -29,7 +29,23 @@
 // Health limits for the measured 4 kHz interval; unsigned timestamp subtraction supports timer wraparound
 #define IMU_DT_MIN_US   175U
 #define IMU_DT_MAX_US   350U
-#define IMU_TIMEOUT_US  1000000U // One-second timeout threshold reserved for acquisition monitoring
+
+// Provisional limits measured from the watermark, in microseconds. Tune independently on target.
+// A 33-byte transfer at 10.5 MHz takes about 25 us on the wire. Allow two output periods
+// for DMA and interrupt latency. The worker can only abort a missing callback when scheduled.
+#ifndef IMU_DMA_TIMEOUT_US
+#define IMU_DMA_TIMEOUT_US       (2U * IMU_OUTPUT_PERIOD_US)
+#endif
+#ifndef IMU_WATERMARK_TIMEOUT_US
+#define IMU_WATERMARK_TIMEOUT_US (4U * IMU_OUTPUT_PERIOD_US)
+#endif
+#ifndef IMU_SAMPLE_MAX_AGE_US
+#define IMU_SAMPLE_MAX_AGE_US    (4U * IMU_OUTPUT_PERIOD_US)
+#endif
+
+#if IMU_DMA_TIMEOUT_US == 0U || IMU_WATERMARK_TIMEOUT_US == 0U || IMU_SAMPLE_MAX_AGE_US == 0U
+#error "IMU timeouts and sample age must be nonzero"
+#endif
 
 // Number of stationary samples used for blocking startup gyro-bias calibration
 #define IMU_GYRO_CALIBRATION_SAMPLE_COUNT 200U
